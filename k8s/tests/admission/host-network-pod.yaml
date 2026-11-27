@@ -1,0 +1,34 @@
+# k8s/tests/admission/host-network-pod.yaml
+#
+# Expected: REFUSED by Pod Security Admission ("restricted").
+# Uses the app's own signed image (CI substitutes IMAGE_REF_PLACEHOLDER
+# with the signed digest) and passes every Kyverno hardening rule, but asks
+# for the node's network namespace. The Kyverno hardening policy does not
+# check host namespaces; the built-in Pod Security Admission does. The two
+# layers cover different things.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: host-network
+  namespace: secure-python-app
+spec:
+  hostNetwork: true
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: app
+      image: IMAGE_REF_PLACEHOLDER
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        limits:
+          cpu: 100m
+          memory: 128Mi

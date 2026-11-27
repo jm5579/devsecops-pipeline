@@ -300,7 +300,22 @@ jobs:
       # Kubernetes 1.37 API schemas. -strict also rejects unknown fields,
       # which Kubernetes would otherwise silently drop.
       - name: Validate manifests against the Kubernetes 1.37 schemas
-        run: kubeconform -strict -summary -kubernetes-version 1.37.0 k8s-validate-results/rendered-ci.yaml k8s/tests/*.yaml
+        run: |
+          kubeconform -strict -summary -kubernetes-version 1.37.0 \
+            k8s-validate-results/rendered-ci.yaml k8s/tests/*.yaml k8s/tests/admission/*.yaml policies/tests/pods.yaml
+
+      # Same checksum pinning as kubeconform, for the Kyverno CLI.
+      - name: Install the Kyverno CLI (checksum pinned)
+        run: |
+          curl -fsSLo kyverno-cli.tar.gz https://github.com/kyverno/kyverno/releases/download/v1.20.0/kyverno-cli_v1.20.0_linux_x86_64.tar.gz
+          echo "06b8f3ca7b5626473be8fb4d343ad54ab84e317142766f72420e7d44b80942e2  kyverno-cli.tar.gz" | sha256sum --check
+          tar -xzf kyverno-cli.tar.gz kyverno
+          sudo mv kyverno /usr/local/bin/
+
+      # Unit tests for the admission policies, no cluster needed: the
+      # hardened pod must pass and each pod that breaks one rule must fail.
+      - name: Unit-test the Kyverno policies
+        run: kyverno test policies/tests --detailed-results
 
       - name: Set up Python ${{ env.PYTHON_VERSION }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -704,6 +719,41 @@ jobs:
           kubectl version
           kubectl get nodes -o wide
 
+      # SECURITY DECISION: Kyverno is installed from its official Helm chart
+      # at a pinned version, and the policies are applied BEFORE the app.
+      # The app's own pods therefore have to pass signature verification
+      # and the hardening rules to start at all.
+      - name: Install Kyverno 1.20 (Helm chart 3.10.0)
+        run: |
+          helm repo add kyverno https://kyverno.github.io/kyverno/
+          helm repo update kyverno
+          helm install kyverno kyverno/kyverno --version 3.10.0 \
+            --namespace kyverno --create-namespace --wait --timeout 5m
+          kubectl -n kyverno get pods
+
+      # Waits until BOTH policies are actually refusing requests (checked
+      # with server-side dry runs, which go through admission but create
+      # nothing), so the app can't slip in before enforcement starts.
+      - name: Apply admission policies and wait until they enforce
+        run: |
+          kubectl apply -f policies/require-pod-hardening.yaml -f policies/verify-image-signatures.yaml
+          kubectl apply -f k8s/base/namespace.yaml
+          kubectl create namespace policy-test
+          for i in $(seq 1 90); do
+            HARD=$(kubectl apply --dry-run=server -f k8s/tests/admission/root-pod.yaml 2>&1 || true)
+            SIG=$(kubectl apply --dry-run=server -f k8s/tests/admission/unsigned-image-pod.yaml 2>&1 || true)
+            if echo "$HARD" | grep -q require-pod-hardening && echo "$SIG" | grep -q verify-image-signatures; then
+              echo "Both policies are enforcing (check $i)"
+              kubectl get validatingpolicies,imagevalidatingpolicies
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Policies did not start enforcing in time"
+          echo "$HARD"; echo "$SIG"
+          kubectl get validatingpolicies,imagevalidatingpolicies -o yaml
+          exit 1
+
       # The overlay gets the exact digest that publish-sign pushed, scanned
       # and signed. The grep fails the step if the all-zero placeholder
       # digest from the base somehow survived.
@@ -748,6 +798,45 @@ jobs:
           fi
           echo "$OUT" | grep -q -i -E "timed out|refused|unreachable" || { echo "INCONCLUSIVE: unexpected error"; exit 1; }
           echo "PASS: outbound connection from the app pod was blocked"
+
+      # Evidence for blocked deploys. Each manifest is built so that exactly
+      # one control can refuse it. The step fails if any manifest is
+      # admitted, or is refused by a different control than expected.
+      - name: Admission tests (blocked deploys)
+        run: |
+          mkdir -p k8s-deploy-results/admission
+          expect_refused() { # <manifest> <text the refusal must contain> <label>
+            set +e
+            OUT=$(kubectl apply -f "$1" 2>&1)
+            RC=$?
+            set -e
+            echo "$OUT" > "k8s-deploy-results/admission/$3.txt"
+            echo "--- $3"
+            echo "$OUT"
+            if [ "$RC" -eq 0 ]; then echo "FAIL: $3 was admitted"; return 1; fi
+            echo "$OUT" | grep -q "$2" || { echo "FAIL: $3 was refused, but not by $2"; return 1; }
+            echo "PASS: $3 refused by $2"
+          }
+          expect_refused k8s/tests/admission/unsigned-image-pod.yaml verify-image-signatures unsigned-image
+          expect_refused k8s/tests/admission/root-pod.yaml require-pod-hardening root-pod
+          sed "s|IMAGE_REF_PLACEHOLDER|$IMAGE_REF|" k8s/tests/admission/host-network-pod.yaml > host-network-pod.yaml
+          expect_refused host-network-pod.yaml "violates PodSecurity" host-network
+
+          {
+            echo "### Blocked deploys (admission control evidence)"
+            echo ""
+            echo "App pods admitted after passing every policy:"
+            echo '```'
+            kubectl -n secure-python-app get pods -o jsonpath='{range .items[*]}{.metadata.name}{"  "}{.spec.containers[0].image}{"\n"}{end}'
+            echo '```'
+            for f in unsigned-image root-pod host-network; do
+              echo ""
+              echo "**$f** (refused)"
+              echo '```'
+              cat "k8s-deploy-results/admission/$f.txt"
+              echo '```'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Record cluster state
         if: always()

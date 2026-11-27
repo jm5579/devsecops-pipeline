@@ -1,0 +1,24 @@
+# k8s/tests/admission/root-pod.yaml
+#
+# Expected: REFUSED by Kyverno policy require-pod-hardening.
+# A typical copy-pasted pod spec: runs as root, writable filesystem, all
+# default capabilities, no limits. It goes into policy-test, a namespace
+# WITHOUT Pod Security labels, so Kyverno is the only control that can
+# refuse it - this is the gap the cluster-wide policy closes.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: policy-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: root-pod
+  namespace: policy-test
+spec:
+  containers:
+    - name: curl
+      image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+      command: ["sleep", "3600"]
+      securityContext:
+        runAsUser: 0

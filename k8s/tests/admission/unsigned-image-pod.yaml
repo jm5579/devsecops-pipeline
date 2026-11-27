@@ -1,0 +1,32 @@
+# k8s/tests/admission/unsigned-image-pod.yaml
+#
+# Expected: REFUSED by Kyverno policy verify-image-signatures.
+# Fully hardened (passes Pod Security "restricted" and the hardening
+# policy), but the image was not signed by this repository's workflow, so
+# the signature check is the only thing that can refuse it.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: unsigned-image
+  namespace: secure-python-app
+spec:
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 100
+    runAsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: curl
+      image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+      command: ["sleep", "3600"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        limits:
+          cpu: 100m
+          memory: 64Mi
