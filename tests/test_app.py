@@ -44,6 +44,13 @@ def test_lookup_rejects_overlong_host(client):
     assert response.status_code == 400
 
 
+def test_command_injection_endpoint_is_gone(client):
+    # Regression test: /diagnostics passed user input to a shell (CWE-78)
+    # and was removed after the CodeQL gate blocked it.
+    response = client.get("/diagnostics", query_string={"host": "127.0.0.1;id"})
+    assert response.status_code == 404
+
+
 def test_lookup_resolves_localhost(client):
     response = client.get("/lookup", query_string={"host": "localhost"})
     assert response.status_code == 200
