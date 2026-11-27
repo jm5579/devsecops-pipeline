@@ -295,6 +295,42 @@ jobs:
           # any registry at this stage - it only gets pushed after every
           # scan gate has passed.
 
+      # SECURITY DECISION: a Software Bill of Materials lists every package
+      # in the image - Debian OS packages and Python packages, direct and
+      # transitive - with versions and package URLs. When a new CVE lands,
+      # the SBOM answers "are we affected?" without rebuilding or rescanning.
+      # It is generated from the exact image that the scans below inspect,
+      # and later attached to the pushed image as a signed attestation.
+      - name: Generate CycloneDX SBOM with Syft
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          format: cyclonedx-json
+          output-file: sbom.cdx.json
+          syft-version: v1.57.2
+          upload-artifact: false
+          upload-release-assets: false
+
+      - name: Summarize SBOM
+        run: |
+          {
+            echo "### SBOM (CycloneDX)"
+            echo ""
+            echo "Spec version: $(jq -r '.specVersion' sbom.cdx.json)"
+            echo ""
+            echo "Components: $(jq '.components | length' sbom.cdx.json)"
+            echo ""
+            echo "By type:"
+            jq -r '[.components[] | (.purl // "" | capture("^pkg:(?<t>[^/]+)/").t // "other")] | group_by(.) | map("- \(.[0]): \(length)") | .[]' sbom.cdx.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-cyclonedx
+          path: sbom.cdx.json
+          retention-days: 90
+
       - name: Save image as artifact for downstream jobs
         run: docker save ${{ env.IMAGE_NAME }}:${{ github.sha }} -o image.tar
 
@@ -440,7 +476,135 @@ jobs:
           retention-days: 30
 
   # ---------------------------------------------------------------------
-  # Stage 7: Security findings aggregation and report generation
+  # Stage 7: Publish, sign and attest the image - only after every gate
+  # ---------------------------------------------------------------------
+  publish-sign:
+    name: Publish, Sign & Attest Image
+    needs: [codeql-sast, dependency-scan, iac-scan, trivy-container-scan, zap-dast-scan]
+    # Forked PRs and Dependabot PRs run with a read-only token and can't
+    # push packages or mint an OIDC token, so they stop at the gates.
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push the image and its signatures to GHCR
+      id-token: write # GitHub OIDC token, exchanged for a short-lived signing certificate
+      attestations: write # store the provenance attestation in GitHub
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      GHCR_IMAGE: ghcr.io/jm5579/devsecops-pipeline
+      # Who is allowed to have signed the image: this workflow file in this
+      # repository, on any ref, with a token issued by GitHub Actions.
+      CERT_IDENTITY_REGEXP: ^https://github\.com/jm5579/devsecops-pipeline/\.github/workflows/devsecops-pipeline\.yml@refs/.+$
+      CERT_OIDC_ISSUER: https://token.actions.githubusercontent.com
+    steps:
+      - name: Download image artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docker-image
+
+      - name: Download SBOM artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom-cyclonedx
+
+      - name: Load image
+        run: docker load -i image.tar
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # SECURITY DECISION: everything after the push refers to the image by
+      # its content digest (sha256:...), never by tag. A digest is a hash of
+      # the image itself, so the thing that gets signed, attested and
+      # deployed is provably the thing that was scanned.
+      - name: Push image to GHCR
+        id: push
+        run: |
+          docker tag "$IMAGE_NAME:$GITHUB_SHA" "$GHCR_IMAGE:$GITHUB_SHA"
+          docker push "$GHCR_IMAGE:$GITHUB_SHA"
+          DIGEST=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$GHCR_IMAGE:$GITHUB_SHA" \
+                   | grep "^$GHCR_IMAGE@" | head -n 1 | cut -d@ -f2)
+          test -n "$DIGEST"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "image=$GHCR_IMAGE@$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Pushed $GHCR_IMAGE@$DIGEST"
+
+      # SECURITY DECISION: keyless signing. cosign trades this job's GitHub
+      # OIDC token for a signing certificate from Sigstore's Fulcio CA that
+      # is valid for about ten minutes and names this workflow as the
+      # signer. The signature is logged in the public Rekor transparency
+      # log. There is no private key to store, rotate or leak.
+      - name: Sign the image (keyless)
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image }}
+        run: cosign sign --yes "$IMAGE_REF"
+
+      - name: Attach the SBOM as a signed attestation
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image }}
+        run: cosign attest --yes --type cyclonedx --predicate sbom.cdx.json "$IMAGE_REF"
+
+      # SECURITY DECISION: SLSA build provenance records which repository,
+      # commit, workflow and run produced this digest, signed with the same
+      # keyless flow. It lets a consumer check where an image came from,
+      # not just that someone signed it.
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.GHCR_IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      # The job fails unless the signature, the SBOM attestation and the
+      # provenance all verify against the expected signer identity.
+      - name: Verify signature, SBOM attestation and provenance
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cosign verify "$IMAGE_REF" \
+            --certificate-identity-regexp "$CERT_IDENTITY_REGEXP" \
+            --certificate-oidc-issuer "$CERT_OIDC_ISSUER" > cosign-verify.json
+          cosign verify-attestation "$IMAGE_REF" --type cyclonedx \
+            --certificate-identity-regexp "$CERT_IDENTITY_REGEXP" \
+            --certificate-oidc-issuer "$CERT_OIDC_ISSUER" > /dev/null
+          gh attestation verify "oci://$IMAGE_REF" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/devsecops-pipeline.yml"
+
+          {
+            echo "### Published and signed image"
+            echo ""
+            echo "\`$IMAGE_REF\`"
+            echo ""
+            echo "- cosign signature: verified"
+            echo "- CycloneDX SBOM attestation: verified"
+            echo "- SLSA build provenance: verified"
+            echo ""
+            echo "Verify it yourself:"
+            echo '```'
+            echo "cosign verify $IMAGE_REF \\"
+            echo "  --certificate-identity-regexp '$CERT_IDENTITY_REGEXP' \\"
+            echo "  --certificate-oidc-issuer $CERT_OIDC_ISSUER"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------
+  # Stage 8: Security findings aggregation and report generation
   # ---------------------------------------------------------------------
   security-report:
     name: Aggregate Security Findings
@@ -491,7 +655,7 @@ jobs:
           # and change-management evidence requests.
 
   # ---------------------------------------------------------------------
-  # Stage 8: Conditional deployment to AWS EC2 - only when every gate passed
+  # Stage 9: Conditional deployment to AWS EC2 - only when every gate passed
   # ---------------------------------------------------------------------
   deploy:
     name: Deploy to AWS EC2
