@@ -51,6 +51,9 @@ def add_security_headers(response):
     response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
     response.headers["Cross-Origin-Embedder-Policy"] = "require-corp"
     response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    # Responses are small and dynamic, so nothing should be stored by a
+    # browser or a shared proxy cache (ZAP alert 10049).
+    response.headers["Cache-Control"] = "no-store"
     return response
 
 @app.route("/")

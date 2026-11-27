@@ -1,10 +1,12 @@
 <!DOCTYPE html>
-<!--
+{#
   index.html
   Static landing page. No user-supplied data is ever passed into this
   template, so Jinja2's default autoescaping (left enabled - we never set
   autoescape=False anywhere in app.py) is sufficient to prevent XSS here.
--->
+  This is a Jinja comment, stripped on the server, so developer notes are
+  never sent to browsers (ZAP alert 10027 flagged the earlier HTML comment).
+#}
 <html lang="en">
 <head>
     <meta charset="UTF-8">
