@@ -16,8 +16,12 @@ resource "aws_ecr_repository" "app" {
     scan_on_push = true
   }
 
+  # SECURITY DECISION: KMS encryption with the AWS-managed ECR key, so key
+  # use is logged in CloudTrail and governed by KMS, at no extra key cost
+  # (checkov CKV_AWS_136). Changing this forces a new repository, which is
+  # harmless while the stack is torn down.
   encryption_configuration {
-    encryption_type = "AES256"
+    encryption_type = "KMS"
   }
 
   tags = {
@@ -145,6 +149,7 @@ module "iam" {
 # The EC2 module's security group allows traffic from THIS security
 # group only, never a raw public CIDR.
 resource "aws_security_group" "ingress" {
+  #checkov:skip=CKV2_AWS_5:Placeholder for the future ALB or VPN ingress path. It is intentionally unattached and exists so the app security group can name it as its only allowed source.
   name        = "secure-python-app-ingress-sg"
   description = "Represents the trusted ingress path (ALB/VPN) permitted to reach the application"
   vpc_id      = module.vpc.vpc_id
@@ -190,6 +195,7 @@ module "ec2" {
 # parameter exists but its value is deliberately never set from a
 # Terraform variable, so it never appears in state or a plan diff.
 resource "aws_ssm_parameter" "flask_secret_key" {
+  #checkov:skip=CKV_AWS_337:SecureString encrypted with the AWS-managed aws/ssm key, which the instance role can already decrypt through SSM. A customer-managed key needs a key policy granting that role and is deferred until it can be tested.
   name        = "/secure-python-app/flask-secret-key"
   type        = "SecureString"
   description = "Flask SECRET_KEY, populated out-of-band - see README > GitHub Actions Secrets Configuration"

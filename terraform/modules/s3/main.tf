@@ -7,6 +7,7 @@
 # expect any data-at-rest bucket to be configured by default.
 
 resource "aws_kms_key" "s3" {
+  #checkov:skip=CKV2_AWS_64:Uses the AWS default key policy (the account administers the key and IAM policies grant use). A least-privilege key policy is deferred until it can be tested against a live CloudTrail delivery.
   description             = "KMS key for ${var.bucket_name} server-side encryption"
   deletion_window_in_days = 30
   enable_key_rotation     = true # SECURITY DECISION: automatic yearly key rotation without re-encrypting existing data
@@ -22,6 +23,8 @@ resource "aws_kms_alias" "s3" {
 }
 
 resource "aws_s3_bucket" "this" {
+  #checkov:skip=CKV_AWS_144:Single region by design (ca-central-1 data residency). Versioning plus KMS already cover accidental deletion. Replication would double storage cost at portfolio scale.
+  #checkov:skip=CKV2_AWS_62:No downstream consumer for S3 event notifications in this project. Access is audited through CloudTrail and server access logs instead.
   bucket = var.bucket_name
 
   tags = {
@@ -106,6 +109,20 @@ resource "aws_s3_bucket_lifecycle_configuration" "this" {
 
     filter {
       prefix = "app-logs/"
+    }
+  }
+
+  # SECURITY DECISION: parts of a multipart upload that never completes are
+  # invisible in normal listings but still stored and billed. Clean them
+  # up after 7 days, bucket-wide (checkov CKV_AWS_300).
+  rule {
+    id     = "abort-incomplete-multipart-uploads"
+    status = "Enabled"
+
+    filter {}
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 7
     }
   }
 }

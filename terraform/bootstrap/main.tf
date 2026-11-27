@@ -36,6 +36,10 @@ variable "state_bucket_name" {
 }
 
 resource "aws_s3_bucket" "terraform_state" {
+  #checkov:skip=CKV_AWS_18:Server access logging needs a second bucket created before this one, which this one-time bootstrap config deliberately avoids. Deferred.
+  #checkov:skip=CKV_AWS_144:Single region by design (ca-central-1 data residency). Versioning keeps every prior state file for recovery.
+  #checkov:skip=CKV2_AWS_62:No downstream consumer for S3 event notifications on the state bucket.
+  #checkov:skip=CKV2_AWS_61:No lifecycle rule on purpose. Every noncurrent state version is kept so any past state can be restored.
   bucket = var.state_bucket_name
 
   # SECURITY DECISION: prevent `terraform destroy` from ever deleting the
@@ -74,6 +78,8 @@ resource "aws_s3_bucket_public_access_block" "terraform_state" {
 }
 
 resource "aws_dynamodb_table" "terraform_locks" {
+  #checkov:skip=CKV_AWS_28:The table only holds short-lived state-lock rows. There is nothing to restore, so point-in-time recovery adds cost without value.
+  #checkov:skip=CKV_AWS_119:Encrypted at rest with the AWS-managed DynamoDB key. Lock rows contain only a lock ID and a state checksum, so a customer-managed key adds cost without protecting sensitive data.
   name         = "${var.state_bucket_name}-locks"
   billing_mode = "PAY_PER_REQUEST"
   hash_key     = "LockID"
