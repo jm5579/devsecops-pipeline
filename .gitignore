@@ -57,3 +57,8 @@ terraform.rc
 # ---- Pipeline artifacts (generated, not source) ----------------------------
 security-reports/
 *.sarif
+
+# ---- Terraform plan files ---------------------------------------------------
+# SECURITY DECISION: a saved plan embeds a snapshot of prior state (account
+# IDs, ARNs, sometimes sensitive values) and must never be committed.
+*.tfplan
