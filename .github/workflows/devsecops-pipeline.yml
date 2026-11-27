@@ -8,6 +8,13 @@
 # every single security job before it succeeded - GitHub Actions treats
 # `needs` as an implicit AND, so there is no code path that reaches AWS
 # without passing every gate.
+#
+# SECURITY DECISION: every action is pinned to a full commit SHA, with the
+# release tag in a trailing comment. A tag is a movable pointer, the same
+# way `:latest` is for container images. In March 2026 an attacker
+# force-pushed 76 of the 77 tags in aquasecurity/trivy-action to malicious
+# commits, so every workflow using `@<tag>` ran the attacker's code. A SHA
+# cannot be repointed.
 name: DevSecOps Pipeline
 
 on:
@@ -19,8 +26,7 @@ on:
 
 # SECURITY DECISION: the default GITHUB_TOKEN permission is read-only at
 # the workflow level. Individual jobs that need to write (e.g. to upload
-# a CodeQL SARIF file or comment on a PR) elevate only the specific
-# permission they need, following least privilege.
+# a SARIF file) elevate only the specific permission they need.
 permissions:
   contents: read
 
@@ -28,30 +34,36 @@ env:
   AWS_REGION: ca-central-1 # SECURITY DECISION: Canadian region for data residency
   PYTHON_VERSION: "3.12"
   IMAGE_NAME: secure-python-app
+  TRIVY_VERSION: v0.76.2 # pinned scanner binary, not whatever the action defaults to
 
 jobs:
   # ---------------------------------------------------------------------
-  # Stage 1: Checkout and environment setup
+  # Stage 1: Checkout, environment setup and unit tests
   # ---------------------------------------------------------------------
   setup:
-    name: Checkout & Setup
+    name: Setup & Unit Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false # SECURITY DECISION: don't leave a token on disk for later steps
 
       - name: Set up Python ${{ env.PYTHON_VERSION }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
-        run: pip install --no-cache-dir -r requirements.txt
+        run: pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt
+
+      - name: Run unit tests
+        env:
+          FLASK_SECRET_KEY: unit-test-only-not-a-real-secret
+        run: python -m pytest -q
 
   # ---------------------------------------------------------------------
-  # Stage 2: CodeQL SAST scan
+  # Stage 2: CodeQL SAST scan (blocks on high and critical findings)
   # ---------------------------------------------------------------------
   codeql-sast:
     name: CodeQL SAST Scan
@@ -62,43 +74,125 @@ jobs:
       security-events: write # required to upload SARIF results
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@v3
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: python
           queries: security-extended # SECURITY DECISION: broader query pack than the default, catches more CWE classes
 
-      - name: Autobuild
-        uses: github/codeql-action/autobuild@v3
-
       - name: Perform CodeQL analysis
-        uses: github/codeql-action/analyze@v3
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: "/language:python"
-          # SECURITY DECISION: CodeQL results surface as GitHub code
-          # scanning alerts automatically; we don't need a manual
-          # pass/fail parse here because a `security-extended` finding at
-          # error severity fails this job by default, which blocks the
-          # downstream `security-report` and `deploy` jobs via `needs`.
+          output: codeql-results
+
+      # SECURITY DECISION: the analyze step uploads findings to the
+      # Security tab but never fails the job on its own, so without this
+      # step CodeQL would only report. This step reads the SARIF file and
+      # fails the job if any finding has a GitHub security severity of
+      # 7.0 or higher (high or critical) - the same HIGH/CRITICAL bar the
+      # Trivy gate uses.
+      - name: Enforce CodeQL HIGH and CRITICAL gate
+        run: |
+          SARIF=$(ls codeql-results/*.sarif | head -n 1)
+          jq '[ .runs[] as $run
+                | ( [ ($run.tool.driver.rules // [])[],
+                      (($run.tool.extensions // []) | map(.rules // []) | add // [])[] ]
+                    | map({ (.id): ((.properties["security-severity"] // "0") | tonumber) })
+                    | add // {} ) as $sev
+                | $run.results[]
+                | select(((.suppressions // []) | length) == 0)
+                | (.ruleId // .rule.id) as $id
+                | { rule: $id,
+                    severity: ($sev[$id] // 0),
+                    file: .locations[0].physicalLocation.artifactLocation.uri,
+                    line: .locations[0].physicalLocation.region.startLine }
+                | select(.severity >= 7.0) ]' "$SARIF" > codeql-results/blocking-findings.json
+
+          COUNT=$(jq length codeql-results/blocking-findings.json)
+          {
+            echo "### CodeQL gate"
+            echo ""
+            echo "Threshold: security severity 7.0 or higher (high and critical)."
+            echo ""
+            echo "Blocking findings: **$COUNT**"
+            jq -r '.[] | "- `\(.rule)` (severity \(.severity)) at `\(.file):\(.line)`"' codeql-results/blocking-findings.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$COUNT" -gt 0 ]; then
+            jq -r '.[] | "::error file=\(.file),line=\(.line)::CodeQL \(.rule) (security severity \(.severity)) blocks this build"' codeql-results/blocking-findings.json
+            exit 1
+          fi
+          echo "No high or critical CodeQL findings."
+
+      - name: Upload CodeQL results artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: codeql-results
+          path: codeql-results/
+          retention-days: 30
 
   # ---------------------------------------------------------------------
-  # Stage 3: Snyk dependency vulnerability scan (blocks on critical)
+  # Stage 3: Dependency vulnerability scan (blocks on any known CVE)
   # ---------------------------------------------------------------------
-  snyk-dependency-scan:
-    name: Snyk Dependency Scan (Skipped)
+  dependency-scan:
+    name: pip-audit Dependency Scan
     needs: setup
     runs-on: ubuntu-latest
-
     steps:
-      - name: Explain temporary skip
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install pip-audit
+        run: pip install --no-cache-dir pip-audit==2.10.1
+
+      # SECURITY DECISION: pip-audit (maintained by the Python Packaging
+      # Authority) resolves the full dependency tree from requirements.txt,
+      # including transitive packages, and checks every package against
+      # the PyPI and OSV advisory databases. It fails on ANY known
+      # vulnerability - an exception would have to be added explicitly
+      # with --ignore-vuln, which is visible in code review.
+      - name: Audit dependencies
         run: |
-          echo "Snyk dependency scanning is temporarily skipped."
-          echo "The current Snyk plan does not provide the API token required by this workflow."
-          echo "CodeQL, Trivy, and OWASP ZAP remain enabled."
+          mkdir -p pip-audit-results
+          set +e
+          pip-audit --requirement requirements.txt --strict --progress-spinner off \
+            --format json --output pip-audit-results/pip-audit.json
+          STATUS=$?
+          set -e
+
+          {
+            echo "### pip-audit"
+            echo ""
+            echo "| Package | Version | Advisory | Fixed in |"
+            echo "|---|---|---|---|"
+            jq -r '.dependencies[] | select((.vulns // []) | length > 0) | .name as $n | .version as $v
+                   | .vulns[] | "| \($n) | \($v) | \(.id) | \(.fix_versions | join(", ")) |"' pip-audit-results/pip-audit.json
+            echo ""
+            echo "Packages audited: $(jq '.dependencies | length' pip-audit-results/pip-audit.json)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          exit $STATUS
+
+      - name: Upload pip-audit results artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: pip-audit-results
+          path: pip-audit-results/
+          retention-days: 30
 
   # ---------------------------------------------------------------------
   # Stage 4: Docker image build
@@ -109,30 +203,33 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build image (not pushed yet - scan gate comes first)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           push: false
           load: true
           tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           # SECURITY DECISION: the image is built and loaded into the
           # local Docker daemon only. It is intentionally NOT pushed to
-          # any registry at this stage - it only gets pushed after Trivy
-          # and ZAP have both passed, in the `deploy` job below.
+          # any registry at this stage - it only gets pushed after every
+          # scan gate has passed.
 
       - name: Save image as artifact for downstream jobs
         run: docker save ${{ env.IMAGE_NAME }}:${{ github.sha }} -o image.tar
 
       - name: Upload image artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: docker-image
           path: image.tar
@@ -150,12 +247,12 @@ jobs:
       security-events: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Download image artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: docker-image
 
@@ -163,8 +260,9 @@ jobs:
         run: docker load -i image.tar
 
       - name: Generate Trivy SARIF report
-        uses: aquasecurity/trivy-action@v0.35.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          version: ${{ env.TRIVY_VERSION }}
           image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
           format: sarif
           output: trivy-results.sarif
@@ -172,8 +270,9 @@ jobs:
           ignore-unfixed: true
 
       - name: Enforce Trivy HIGH and CRITICAL gate
-        uses: aquasecurity/trivy-action@v0.35.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          version: ${{ env.TRIVY_VERSION }}
           image-ref: ${{ env.IMAGE_NAME }}:${{ github.sha }}
           format: table
           severity: "HIGH,CRITICAL"
@@ -182,13 +281,14 @@ jobs:
           scanners: vuln
 
       - name: Upload Trivy scan results to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         if: always()
         with:
           sarif_file: trivy-results.sarif
+          category: trivy-container
 
       - name: Upload Trivy results artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: trivy-results
@@ -204,12 +304,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Download image artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: docker-image
 
@@ -217,16 +317,16 @@ jobs:
         run: docker load -i image.tar
 
       - name: Run target container for DAST scanning
+        env:
+          FLASK_SECRET_KEY: ${{ secrets.CI_TEST_FLASK_SECRET_KEY }}
         run: |
-          docker run -d --name target-app \
-            -p 8080:8080 \
-            -e FLASK_SECRET_KEY="${{ secrets.CI_TEST_FLASK_SECRET_KEY }}" \
-            ${{ env.IMAGE_NAME }}:${{ github.sha }}
           # SECURITY DECISION: even the ephemeral CI test instance reads
-          # its secret key from a GitHub Actions secret rather than a
-          # hardcoded value, so the workflow never contains a plaintext
-          # credential, matching the "zero hardcoded secrets" requirement
-          # even in test/demo scenarios.
+          # its secret key from a GitHub Actions secret, passed through the
+          # environment rather than interpolated into the command line, so
+          # the value never appears in the rendered script or the process
+          # list.
+          docker run -d --name target-app -p 8080:8080 -e FLASK_SECRET_KEY \
+            ${{ env.IMAGE_NAME }}:${{ github.sha }}
 
           echo "Waiting for container health check..."
           for i in $(seq 1 15); do
@@ -241,33 +341,32 @@ jobs:
           exit 1
 
       - name: Run OWASP ZAP baseline scan
-        uses: zaproxy/action-baseline@v0.14.0
+        uses: zaproxy/action-baseline@de8ad967d3548d44ef623df22cf95c3b0baf8b25 # v0.15.0
         with:
           target: "http://localhost:8080"
-          # SECURITY DECISION: the baseline scan is passive-only by
-          # default (no active attack payloads), which is appropriate
-          # for a scheduled CI job against an ephemeral, isolated
-          # container with no real user data. `rules_file_name` lets us
-          # tune false positives without disabling entire rule classes.
+          # SECURITY DECISION: the baseline scan is passive (it spiders the
+          # app and inspects responses, no attack payloads), which suits an
+          # ephemeral CI container. Any alert fails this job unless
+          # .zap/rules.tsv lists it as IGNORE with a written reason, so
+          # every accepted finding is visible in code review.
           rules_file_name: ".zap/rules.tsv"
           cmd_options: "-a"
-          fail_action: false
+          fail_action: true
           allow_issue_writing: false
-          # SECURITY DECISION: the ZAP report is still generated and
-          # reviewed, but informational-only findings do not block
-          # deployment. High, Medium, and Low findings have already been
-          # remediated in the application.
 
       - name: Stop and remove target container
         if: always()
         run: docker rm -f target-app || true
 
       - name: Upload ZAP report artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: zap-results
-          path: report_html.html
+          path: |
+            report_html.html
+            report_md.md
+            report_json.json
           retention-days: 30
 
   # ---------------------------------------------------------------------
@@ -275,12 +374,12 @@ jobs:
   # ---------------------------------------------------------------------
   security-report:
     name: Aggregate Security Findings
-    needs: [codeql-sast, snyk-dependency-scan, trivy-container-scan, zap-dast-scan]
+    needs: [codeql-sast, dependency-scan, trivy-container-scan, zap-dast-scan]
     runs-on: ubuntu-latest
     if: always()
     steps:
       - name: Download all scan artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: security-reports
           pattern: "*-results"
@@ -299,41 +398,46 @@ jobs:
             echo "| Gate | Job Result |"
             echo "|------|------------|"
             echo "| CodeQL SAST | ${{ needs.codeql-sast.result }} |"
-            echo "| Snyk Dependency Scan | ${{ needs.snyk-dependency-scan.result }} |"
+            echo "| pip-audit Dependency Scan | ${{ needs.dependency-scan.result }} |"
             echo "| Trivy Container Scan | ${{ needs.trivy-container-scan.result }} |"
             echo "| OWASP ZAP DAST Scan | ${{ needs.zap-dast-scan.result }} |"
             echo ""
-            echo "Detailed SARIF/HTML output for each tool is attached as"
-            echo "individual workflow artifacts on this run, and CodeQL /"
+            echo "Detailed SARIF/JSON/HTML output for each tool is attached"
+            echo "as individual workflow artifacts on this run, and CodeQL /"
             echo "Trivy findings are also visible under the repository's"
             echo "Security > Code scanning alerts tab."
           } > security-reports/SUMMARY.md
           cat security-reports/SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload aggregated report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: security-findings-report
           path: security-reports/
           retention-days: 90
           # SECURITY DECISION: the aggregated report is retained for 90
           # days (longer than individual tool artifacts) to support audit
-          # and change-management evidence requests, common in federally
-          # regulated environments (see README > Supply Chain Security).
+          # and change-management evidence requests.
 
   # ---------------------------------------------------------------------
   # Stage 8: Conditional deployment to AWS EC2 - only when every gate passed
   # ---------------------------------------------------------------------
   deploy:
     name: Deploy to AWS EC2
-    needs: [codeql-sast, snyk-dependency-scan, trivy-container-scan, zap-dast-scan, security-report]
+    needs: [codeql-sast, dependency-scan, trivy-container-scan, zap-dast-scan, security-report]
     # SECURITY DECISION: this `needs` list is the actual enforcement
     # mechanism for "deploy only if all security gates pass." GitHub
     # Actions will not start this job unless every job listed here
-    # completed with `result == success` (the default behaviour without
-    # an `if:` override), and it also restricts deploys to the main
-    # branch so PR/feature-branch runs never touch production.
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    # completed with `result == success`, and it only runs for pushes to
+    # main so PR/feature-branch runs never touch production.
+    #
+    # The EC2 stack is torn down to avoid paying for an always-on NAT
+    # gateway and instance, so this job also requires the repository
+    # variable EC2_DEPLOY_ENABLED to be "true". Without it the job is
+    # skipped instead of failing against infrastructure that doesn't exist.
+    # See README > "EC2 deployment status" for known issues to fix before
+    # turning it back on.
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.EC2_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: production # SECURITY DECISION: enables required manual reviewers / branch protection in repo settings
     permissions:
@@ -341,12 +445,12 @@ jobs:
       id-token: write # required for OIDC federation to AWS (no long-lived AWS keys)
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Download image artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: docker-image
 
@@ -354,22 +458,20 @@ jobs:
         run: docker load -i image.tar
 
       - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
-          # SECURITY DECISION: we use OpenID Connect federation to assume
-          # an IAM role rather than storing static AWS access keys as a
-          # GitHub secret. This means there is no long-lived AWS
-          # credential to leak, rotate, or accidentally commit - GitHub
-          # issues a short-lived token per run, scoped to this repo/branch
-          # via the IAM role's trust policy. See terraform/modules/iam
-          # and README.md > "GitHub Actions Secrets Configuration".
+          # SECURITY DECISION: OpenID Connect federation to an IAM role
+          # instead of static AWS access keys stored as a GitHub secret.
+          # GitHub issues a short-lived token per run, and the role's trust
+          # policy only accepts tokens for this repository's production
+          # environment (see terraform/modules/iam).
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: gha-devsecops-pipeline-deploy
 
       - name: Log in to Amazon ECR
         id: ecr-login
-        uses: aws-actions/amazon-ecr-login@v2
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
 
       - name: Tag and push image to ECR
         env:
@@ -384,10 +486,8 @@ jobs:
         run: |
           # SECURITY DECISION: deployment uses AWS Systems Manager
           # Run Command over the private, IAM-authenticated SSM channel
-          # instead of SSH. The EC2 instance in terraform/modules/ec2 has
-          # no open inbound SSH port and no key pair - SSM is the only
-          # administrative access path, which removes an entire class of
-          # exposed-port / leaked-key risk.
+          # instead of SSH. The EC2 instance has no inbound SSH port and no
+          # key pair.
           aws ssm send-command \
             --document-name "AWS-RunShellScript" \
             --targets "Key=tag:Name,Values=secure-python-app" \

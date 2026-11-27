@@ -1,0 +1,6 @@
+# requirements-dev.txt
+#
+# Test-only tooling. Never installed into the container image (the
+# Dockerfile only installs requirements.txt), so it is not part of the
+# shipped software and is not covered by the pip-audit gate.
+pytest==9.2.0
