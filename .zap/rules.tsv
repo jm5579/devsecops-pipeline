@@ -11,4 +11,10 @@
 # -Mode, -Site and -User are REQUEST headers that browsers attach. The
 # alert fires because ZAP's own HTTP client does not send them. The server
 # cannot set them, so there is nothing to fix in the application.
+#
+# 10049 "Content Cacheability": an informational classification that fires
+# on every response, whatever the cache headers say. Before the fix it
+# reported "Storable and Cacheable"; the app now sends Cache-Control:
+# no-store and it reports "Non-Storable", which is the intended result.
 90005	IGNORE	(Sec-Fetch-* request headers missing - sent by browsers, not by ZAP's client)
+10049	IGNORE	(Content cacheability classification - responses are already no-store)
