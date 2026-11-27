@@ -24,13 +24,13 @@
 #      disk at runtime, so the container can run with --read-only.
 
 # ---- Stage 1: build ---------------------------------------------------
-FROM python:3.12-slim@sha256:423ed6ab25b1921a477529254bfeeabf5855151dc2c3141699a1bfc852199fbf AS build
+FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS build
 # NOTE: pin the base image by digest, not just tag, so a tag can never be
 # silently repointed to a different (and potentially compromised) image -
 # this is the container-equivalent of pinning requirements.txt by version.
-# Replace the digest above with the current official digest for your
-# target python:3.12-slim release before first build:
-#   docker pull python:3.12-slim && docker inspect --format='{{index .RepoDigests 0}}' python:3.12-slim
+# The digest above is the multi-arch index for python:3.12-slim
+# (Python 3.12.16, published 2026-11-24). To move to a newer build:
+#   docker buildx imagetools inspect python:3.12-slim --format '{{.Manifest.Digest}}'
 
 WORKDIR /build
 
@@ -38,14 +38,18 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --user -r requirements.txt
 
 # ---- Stage 2: runtime ---------------------------------------------------
-FROM python:3.12-slim@sha256:423ed6ab25b1921a477529254bfeeabf5855151dc2c3141699a1bfc852199fbf AS runtime
+FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS runtime
 
 # SECURITY DECISION 4: create an unprivileged, non-root user and group
 # with a fixed UID/GID (rather than a dynamically-assigned one) so file
 # ownership is deterministic across builds and the container never runs
 # as UID 0.
+# SECURITY DECISION 1 (continued): pip is only needed to install packages,
+# which happens in the build stage. Uninstalling it from the runtime image
+# means its CVEs (pip has had several) are no longer shipped or scanned.
 RUN groupadd --gid 10001 appgroup \
-    && useradd --uid 10001 --gid appgroup --shell /usr/sbin/nologin --no-create-home appuser
+    && useradd --uid 10001 --gid appgroup --shell /usr/sbin/nologin --no-create-home appuser \
+    && python -m pip uninstall --yes pip
 
 WORKDIR /app
 
