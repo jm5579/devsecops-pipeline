@@ -195,6 +195,75 @@ jobs:
           retention-days: 30
 
   # ---------------------------------------------------------------------
+  # Stage 3b: Infrastructure as code scan (blocks on any failed check)
+  # ---------------------------------------------------------------------
+  iac-scan:
+    name: Terraform Scan (checkov)
+    needs: setup
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # required to upload SARIF results
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.15.8
+          terraform_wrapper: false
+
+      - name: Terraform format check
+        run: terraform fmt -check -recursive -diff terraform
+
+      # SECURITY DECISION: validate runs with -backend=false, so CI needs no
+      # AWS credentials and never touches remote state. The provider is
+      # installed from the committed .terraform.lock.hcl, which pins its
+      # version and checksums.
+      - name: Terraform validate
+        run: |
+          for dir in terraform terraform/bootstrap; do
+            terraform -chdir="$dir" init -backend=false -input=false
+            terraform -chdir="$dir" validate
+          done
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install checkov
+        run: pip install --no-cache-dir checkov==3.4.11
+
+      # SECURITY DECISION: checkov fails the job on any failed check. A
+      # check is only ever skipped with an inline
+      # `#checkov:skip=<ID>:<reason>` comment on the resource itself, so
+      # every accepted risk and its justification sits next to the code
+      # it applies to and shows up in code review.
+      - name: Run checkov on terraform/
+        run: |
+          checkov --directory terraform --framework terraform --compact --quiet \
+            --output cli --output sarif --output-file-path console,checkov-results
+
+      - name: Upload checkov results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: always() && hashFiles('checkov-results/results_sarif.sarif') != ''
+        with:
+          sarif_file: checkov-results/results_sarif.sarif
+          category: checkov-terraform
+
+      - name: Upload checkov results artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: checkov-results
+          path: checkov-results/
+          retention-days: 30
+
+  # ---------------------------------------------------------------------
   # Stage 4: Docker image build
   # ---------------------------------------------------------------------
   docker-build:
@@ -374,7 +443,7 @@ jobs:
   # ---------------------------------------------------------------------
   security-report:
     name: Aggregate Security Findings
-    needs: [codeql-sast, dependency-scan, trivy-container-scan, zap-dast-scan]
+    needs: [codeql-sast, dependency-scan, iac-scan, trivy-container-scan, zap-dast-scan]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -399,6 +468,7 @@ jobs:
             echo "|------|------------|"
             echo "| CodeQL SAST | ${{ needs.codeql-sast.result }} |"
             echo "| pip-audit Dependency Scan | ${{ needs.dependency-scan.result }} |"
+            echo "| checkov Terraform Scan | ${{ needs.iac-scan.result }} |"
             echo "| Trivy Container Scan | ${{ needs.trivy-container-scan.result }} |"
             echo "| OWASP ZAP DAST Scan | ${{ needs.zap-dast-scan.result }} |"
             echo ""
@@ -424,7 +494,7 @@ jobs:
   # ---------------------------------------------------------------------
   deploy:
     name: Deploy to AWS EC2
-    needs: [codeql-sast, dependency-scan, trivy-container-scan, zap-dast-scan, security-report]
+    needs: [codeql-sast, dependency-scan, iac-scan, trivy-container-scan, zap-dast-scan, security-report]
     # SECURITY DECISION: this `needs` list is the actual enforcement
     # mechanism for "deploy only if all security gates pass." GitHub
     # Actions will not start this job unless every job listed here
