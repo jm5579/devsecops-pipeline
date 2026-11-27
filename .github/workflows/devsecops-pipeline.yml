@@ -265,6 +265,74 @@ jobs:
           retention-days: 30
 
   # ---------------------------------------------------------------------
+  # Stage 3c: Kubernetes manifest validation (no cluster needed)
+  # ---------------------------------------------------------------------
+  k8s-validate:
+    name: Kubernetes Manifest Validation
+    needs: setup
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # required to upload SARIF results
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Render the CI overlay with Kustomize
+        run: |
+          mkdir -p k8s-validate-results
+          kubectl kustomize k8s/overlays/ci > k8s-validate-results/rendered-ci.yaml
+          echo "Rendered $(grep -c '^kind:' k8s-validate-results/rendered-ci.yaml) objects"
+
+      # SECURITY DECISION: the kubeconform binary is downloaded from its
+      # GitHub release and checked against a SHA-256 hash pinned in this
+      # file, so a tampered release asset fails the job instead of running.
+      - name: Install kubeconform (checksum pinned)
+        run: |
+          curl -fsSLo kubeconform.tar.gz https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+          echo "9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  kubeconform.tar.gz" | sha256sum --check
+          tar -xzf kubeconform.tar.gz kubeconform
+          sudo mv kubeconform /usr/local/bin/
+
+      # Catches typos, wrong field names and wrong types against the real
+      # Kubernetes 1.37 API schemas. -strict also rejects unknown fields,
+      # which Kubernetes would otherwise silently drop.
+      - name: Validate manifests against the Kubernetes 1.37 schemas
+        run: kubeconform -strict -summary -kubernetes-version 1.37.0 k8s-validate-results/rendered-ci.yaml k8s/tests/*.yaml
+
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install checkov
+        run: pip install --no-cache-dir checkov==3.4.11
+
+      # Scans exactly what gets applied (the rendered overlay), so a setting
+      # added or removed by an overlay is checked too.
+      - name: Run checkov on the rendered manifests
+        run: |
+          checkov --file k8s-validate-results/rendered-ci.yaml --framework kubernetes --compact --quiet \
+            --output cli --output sarif --output-file-path console,k8s-validate-results/checkov-k8s.sarif
+
+      - name: Upload checkov results to GitHub Security tab
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: always()
+        with:
+          sarif_file: k8s-validate-results/checkov-k8s.sarif
+          category: checkov-kubernetes
+
+      - name: Upload validation results artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: k8s-validate-results
+          path: k8s-validate-results/
+          retention-days: 30
+
+  # ---------------------------------------------------------------------
   # Stage 4: Docker image build
   # ---------------------------------------------------------------------
   docker-build:
@@ -480,7 +548,7 @@ jobs:
   # ---------------------------------------------------------------------
   publish-sign:
     name: Publish, Sign & Attest Image
-    needs: [codeql-sast, dependency-scan, iac-scan, trivy-container-scan, zap-dast-scan]
+    needs: [codeql-sast, dependency-scan, iac-scan, k8s-validate, trivy-container-scan, zap-dast-scan]
     # Forked PRs and Dependabot PRs run with a read-only token and can't
     # push packages or mint an OIDC token, so they stop at the gates.
     if: >-
@@ -604,11 +672,107 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------
+  # Stage 7b: Deploy the signed digest to a throwaway kind cluster and test
+  # ---------------------------------------------------------------------
+  # SECURITY DECISION: a real Kubernetes cluster (kind runs Kubernetes
+  # inside Docker on the runner) is created for every run and destroyed
+  # with the runner. It costs nothing, and it proves the hardened manifests
+  # actually run - a read-only root filesystem or a dropped capability
+  # that breaks the app fails here, not in production.
+  k8s-deploy-kind:
+    name: Deploy to kind & Smoke Test
+    needs: publish-sign
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_REF: ${{ needs.publish-sign.outputs.image }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Create kind cluster (Kubernetes 1.37)
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.33.0
+          node_image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          cluster_name: devsecops
+          wait: 120s
+
+      - name: Show cluster
+        run: |
+          kubectl version
+          kubectl get nodes -o wide
+
+      # The overlay gets the exact digest that publish-sign pushed, scanned
+      # and signed. The grep fails the step if the all-zero placeholder
+      # digest from the base somehow survived.
+      - name: Deploy the signed image by digest
+        run: |
+          (cd k8s/overlays/ci && kustomize edit set image "$IMAGE_REF")
+          kubectl kustomize k8s/overlays/ci > deployed.yaml
+          grep -q "image: $IMAGE_REF" deployed.yaml
+          kubectl apply -f deployed.yaml
+
+          # SECURITY DECISION: the Flask secret is random for every run and
+          # piped through stdin, so it never appears in a command line, a
+          # log line or the repository.
+          openssl rand -hex 32 | kubectl -n secure-python-app create secret generic secure-python-app \
+            --from-file=flask-secret-key=/dev/stdin
+
+          kubectl -n secure-python-app rollout status deployment/secure-python-app --timeout=180s
+          kubectl -n secure-python-app get pods -o wide
+
+      - name: Smoke test from inside the cluster
+        run: |
+          kubectl apply -f k8s/tests/namespace.yaml
+          kubectl apply -f k8s/tests/smoke-test-job.yaml
+          bash k8s/tests/wait-for-job.sh smoke-test smoke-test 150
+
+      - name: NetworkPolicy negative test (unlabelled client is blocked)
+        run: |
+          kubectl apply -f k8s/tests/netpol-probe-job.yaml
+          bash k8s/tests/wait-for-job.sh smoke-test netpol-probe 90
+
+      - name: NetworkPolicy negative test (app has no outbound internet)
+        run: |
+          set +e
+          OUT=$(kubectl -n secure-python-app exec deploy/secure-python-app -c app -- \
+            python -c "import socket; socket.create_connection(('1.1.1.1', 443), timeout=5); print('CONNECTED')" 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          if [ "$RC" -eq 0 ] || echo "$OUT" | grep -q CONNECTED; then
+            echo "FAIL: the app pod reached the internet - egress is not denied"
+            exit 1
+          fi
+          echo "$OUT" | grep -q -i -E "timed out|refused|unreachable" || { echo "INCONCLUSIVE: unexpected error"; exit 1; }
+          echo "PASS: outbound connection from the app pod was blocked"
+
+      - name: Record cluster state
+        if: always()
+        run: |
+          mkdir -p k8s-deploy-results
+          cp deployed.yaml k8s-deploy-results/ 2>/dev/null || true
+          kubectl get all,networkpolicy,serviceaccount -n secure-python-app -o wide > k8s-deploy-results/secure-python-app.txt 2>&1 || true
+          kubectl get pods -n secure-python-app -o yaml > k8s-deploy-results/pods.yaml 2>&1 || true
+          kubectl get events -A --sort-by=.lastTimestamp > k8s-deploy-results/events.txt 2>&1 || true
+          kubectl get pods -A -o wide
+
+      - name: Upload deployment evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: k8s-deploy-results
+          path: k8s-deploy-results/
+          retention-days: 30
+
+  # ---------------------------------------------------------------------
   # Stage 8: Security findings aggregation and report generation
   # ---------------------------------------------------------------------
   security-report:
     name: Aggregate Security Findings
-    needs: [codeql-sast, dependency-scan, iac-scan, trivy-container-scan, zap-dast-scan]
+    needs: [codeql-sast, dependency-scan, iac-scan, k8s-validate, trivy-container-scan, zap-dast-scan]
     runs-on: ubuntu-latest
     if: always()
     steps:
@@ -634,6 +798,7 @@ jobs:
             echo "| CodeQL SAST | ${{ needs.codeql-sast.result }} |"
             echo "| pip-audit Dependency Scan | ${{ needs.dependency-scan.result }} |"
             echo "| checkov Terraform Scan | ${{ needs.iac-scan.result }} |"
+            echo "| Kubernetes Manifest Validation | ${{ needs.k8s-validate.result }} |"
             echo "| Trivy Container Scan | ${{ needs.trivy-container-scan.result }} |"
             echo "| OWASP ZAP DAST Scan | ${{ needs.zap-dast-scan.result }} |"
             echo ""

@@ -81,8 +81,11 @@ ENV PATH="/home/appuser/.local/bin:${PATH}" \
 # Actions Secrets Configuration").
 
 # SECURITY DECISION 4 (continued): drop root privileges for every
-# subsequent instruction and for the running container.
-USER appuser
+# subsequent instruction and for the running container. The numeric
+# UID:GID (rather than the name "appuser") lets Kubernetes verify
+# runAsNonRoot from the image metadata alone - with a user NAME it cannot
+# tell whether that name maps to UID 0, and refuses to start the pod.
+USER 10001:10001
 
 EXPOSE 8080
 

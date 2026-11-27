@@ -1,0 +1,26 @@
+# k8s/base/kustomization.yaml
+#
+# Base manifests for running the app on Kubernetes. Overlays add the
+# environment-specific pieces (for example overlays/ci decides which
+# clients may connect). Render with: kubectl kustomize k8s/overlays/ci
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: secure-python-app
+
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml
+
+images:
+  # SECURITY DECISION: the base points at an all-zero digest that can never
+  # be pulled. The only way to get a runnable image reference is for CI to
+  # set the digest it just built, scanned and signed
+  # (`kustomize edit set image` in overlays/ci). Forgetting that step fails
+  # closed - the pull fails and Kyverno refuses the unsigned reference -
+  # instead of quietly running a mutable tag.
+  - name: ghcr.io/jm5579/devsecops-pipeline
+    digest: sha256:0000000000000000000000000000000000000000000000000000000000000000

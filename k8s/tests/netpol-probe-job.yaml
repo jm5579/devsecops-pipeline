@@ -1,0 +1,53 @@
+# k8s/tests/netpol-probe-job.yaml
+#
+# Negative test for the default-deny NetworkPolicy. Same namespace and same
+# image as the smoke test, but WITHOUT the smoke-test-client label, so the
+# only difference from the passing smoke test is the label the policy
+# checks. The Job succeeds only if the connection is blocked.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: netpol-probe
+  namespace: smoke-test
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 60
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: netpol-probe
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: curl
+          image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              BASE="http://secure-python-app.secure-python-app.svc.cluster.local"
+              curl -sS --max-time 5 -o /dev/null "$BASE/healthz"
+              rc=$?
+              case "$rc" in
+                0)    echo "FAIL: an unlabelled pod reached the app - NetworkPolicy is not enforced"; exit 1 ;;
+                7|28) echo "PASS: connection blocked by the default-deny NetworkPolicy (curl exit $rc)"; exit 0 ;;
+                *)    echo "INCONCLUSIVE: curl exit $rc is not a blocked connection (e.g. 6 = DNS failure)"; exit 1 ;;
+              esac

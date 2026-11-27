@@ -1,0 +1,40 @@
+# k8s/base/networkpolicy.yaml
+#
+# SECURITY DECISION: default deny in both directions. Once a pod is
+# selected by any NetworkPolicy, only traffic some policy explicitly allows
+# gets through. The base allows exactly one thing - DNS lookups to the
+# cluster DNS pods - and leaves "who may connect to the app" to each
+# overlay, so no environment inherits a broader allow rule than it needs.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+# The app's /lookup endpoint resolves hostnames, so pods may reach the
+# cluster DNS pods on port 53 and nothing else outbound.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53

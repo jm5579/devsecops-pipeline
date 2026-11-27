@@ -1,0 +1,14 @@
+# k8s/overlays/ci/kustomization.yaml
+#
+# Overlay used by the kind cluster in CI. CI runs
+#   kustomize edit set image ghcr.io/jm5579/devsecops-pipeline@<signed digest>
+# in this directory before applying it, so the deployed image is exactly
+# the digest that passed every scan and was signed in the same run.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: secure-python-app
+
+resources:
+  - ../../base
+  - networkpolicy-allow-smoke-test.yaml
