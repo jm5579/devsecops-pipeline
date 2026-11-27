@@ -1,15 +1,16 @@
 # Dockerfile
 #
 # SECURITY DECISION SUMMARY (each numbered decision is referenced inline
-# below and explained in full in README.md > "Pipeline Stages" and
-# "Supply Chain Security"):
+# below and explained in README.md > "Supply chain security" and
+# "Kubernetes deployment"):
 #   1. Multi-stage build - the final image contains no compilers, build
-#      tools, or pip cache, shrinking the attack surface Trivy has to scan.
-#   2. Minimal, pinned base image (python:3.12-slim, not `latest`) so the
-#      base OS package set - and therefore the CVE surface - is as small
-#      and as reproducible as possible.
-#   3. Dependencies installed from the pinned requirements.txt only, with
-#      pip's hash/version pinning enforced by the exact `==` pins upstream.
+#      tools, pip cache or pip itself, shrinking the attack surface Trivy
+#      has to scan.
+#   2. Minimal base image (python:3.12-slim) pinned by digest, plus the
+#      Debian security updates published since that digest was built.
+#   3. Dependencies installed only from requirements.txt, where every
+#      package is pinned to an exact version (`==`). Versions are pinned,
+#      hashes are not yet (see README.md > "Future improvements").
 #   4. A dedicated, unprivileged, non-root user runs the application -
 #      Trivy and CIS Docker Benchmark both flag containers that run as
 #      root (CWE-250: Execution with Unnecessary Privileges).
@@ -18,10 +19,11 @@
 #      variables / an env-file, never via ENV in this Dockerfile, ARG,
 #      or COPY of a .env file - `.dockerignore` also excludes .env, .git,
 #      and Terraform state so they can never end up in the build context.
-#   6. HEALTHCHECK lets the orchestrator (and load balancer target group)
-#      detect an unhealthy container automatically.
-#   7. Read-only root filesystem friendliness: the app writes nothing to
-#      disk at runtime, so the container can run with --read-only.
+#   6. HEALTHCHECK lets Docker detect an unhealthy container. Kubernetes
+#      ignores it and uses the probes in k8s/base/deployment.yaml instead.
+#   7. Read-only root filesystem: the only thing written at runtime is
+#      Gunicorn's worker heartbeat file in /tmp, so in Kubernetes the root
+#      filesystem is read-only with a small in-memory /tmp mounted.
 
 # ---- Stage 1: build ---------------------------------------------------
 FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS build
@@ -73,12 +75,11 @@ RUN chown -R appuser:appgroup /app /home/appuser/.local
 ENV PATH="/home/appuser/.local/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
-# SECURITY DECISION: no FLASK_SECRET_KEY, AWS credentials, or Snyk tokens
-# are ever set here. They are supplied at container run time by the
-# orchestrator (systemd EnvironmentFile on the EC2 host, populated from
-# values that originate in GitHub Actions secrets - see
-# .github/workflows/devsecops-pipeline.yml and README.md > "GitHub
-# Actions Secrets Configuration").
+# SECURITY DECISION: no FLASK_SECRET_KEY or other credential is ever set
+# here. It is supplied at container run time: from a Kubernetes Secret in
+# the kind cluster, from a GitHub Actions secret for the ZAP scan
+# container, and from SSM Parameter Store through a systemd
+# EnvironmentFile on the EC2 host (see docs/SECRETS.md).
 
 # SECURITY DECISION 4 (continued): drop root privileges for every
 # subsequent instruction and for the running container. The numeric

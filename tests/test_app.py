@@ -2,7 +2,7 @@
 test_app.py
 -----------
 Smoke tests for the safe application endpoints. These are unrelated to
-the security scanning gates (CodeQL/Snyk/Trivy/ZAP run independently in
+the security scanning gates (CodeQL/pip-audit/Trivy/ZAP run independently in
 CI) but demonstrate that the application itself behaves correctly,
 which a senior reviewer would expect alongside the security tooling.
 """

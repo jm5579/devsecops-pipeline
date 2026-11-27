@@ -17,9 +17,9 @@ from flask import Flask, jsonify, render_template, request
 app = Flask(__name__)
 
 # SECURITY DECISION: Flask's SECRET_KEY must never be hardcoded in source.
-# We read it from an environment variable injected at deploy time via
-# GitHub Actions secrets -> Terraform -> EC2 user-data / systemd
-# EnvironmentFile. If the variable is absent (e.g. local dev), we fail
+# We read it from an environment variable injected at run time (a
+# Kubernetes Secret in the kind cluster, SSM Parameter Store via a systemd
+# EnvironmentFile on EC2). If the variable is absent (e.g. local dev), we fail
 # closed with a loud error rather than silently using a weak default,
 # which is itself a common CWE-798 (hardcoded credentials) finding.
 app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY")
@@ -99,6 +99,6 @@ if __name__ == "__main__":
     # environment variables so that production (systemd/container) always
     # runs with debug=False. Flask's debugger exposes a Werkzeug console
     # that allows arbitrary code execution if left on in production
-    # (CWE-489: Active Debug Code) - a classic Snyk/Bandit finding.
+    # (CWE-489: Active Debug Code) - a classic SAST finding.
     debug_mode = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
     app.run(host="127.0.0.1", port=5000, debug=debug_mode)

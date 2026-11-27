@@ -13,9 +13,21 @@ secret** and add each of the following:
 
 | Secret name | Value | Used by |
 |---|---|---|
-| `SNYK_TOKEN` | Your Snyk API token (Snyk dashboard > Account Settings > API Token) | `snyk-dependency-scan` job |
-| `AWS_DEPLOY_ROLE_ARN` | The `github_actions_deploy_role_arn` Terraform output | `deploy` job (OIDC role assumption) |
 | `CI_TEST_FLASK_SECRET_KEY` | A throwaway random string, e.g. `openssl rand -hex 32` | `zap-dast-scan` job, for the ephemeral CI container only |
+| `AWS_DEPLOY_ROLE_ARN` | The `github_actions_deploy_role_arn` Terraform output | `deploy` job (OIDC role assumption) - only needed if the EC2 deploy is turned on with the `EC2_DEPLOY_ENABLED` repository variable |
+
+**Secrets the pipeline does NOT need:**
+
+- **Registry credentials.** The `publish-sign` job pushes to GitHub
+  Container Registry with the workflow's own short-lived `GITHUB_TOKEN`
+  (`packages: write`).
+- **A signing key.** Images are signed with cosign *keyless* signing: the
+  job's GitHub OIDC token is exchanged for a signing certificate that is
+  valid for about ten minutes. There is no private key to store or rotate.
+- **A Snyk token.** The Snyk job was replaced by `pip-audit`, which needs no
+  account.
+- **The kind cluster's Flask secret.** It is generated at random inside the
+  `k8s-deploy-kind` job on every run and piped to `kubectl` through stdin.
 
 **There is no AWS access key ID / secret access key secret.** Production
 AWS access is granted via OpenID Connect federation
@@ -31,9 +43,12 @@ GitHub secret can no longer hand out a permanent AWS credential.
    once per account).
 2. The `github_actions_deploy` IAM role's trust policy restricts
    `sts:AssumeRoleWithWebIdentity` to tokens whose `sub` claim matches
-   `repo:<your-org>/<your-repo>:ref:refs/heads/main` - so only a workflow
-   run triggered by a push to `main` on this exact repository can assume
-   the role. A fork, a feature branch, or a different repository cannot.
+   `repo:jm5579/devsecops-pipeline:environment:production` - so only a job
+   in this exact repository that runs in the `production` GitHub
+   environment can assume the role. A fork, a different repository, or a
+   job outside that environment cannot. The `deploy` job is the only job
+   that uses the `production` environment, and it only runs for pushes to
+   `main`.
 3. After `terraform apply`, copy the `github_actions_deploy_role_arn`
    output into the `AWS_DEPLOY_ROLE_ARN` secret above.
 
@@ -63,8 +78,8 @@ provisioned entirely inside AWS so it never has to leave AWS:
 
 ## 4. Rotating a secret
 
-- **Snyk token / CI test secret**: update the GitHub secret value; no
-  further action needed, the next workflow run picks it up.
+- **CI test secret**: update the GitHub secret value; no further action
+  needed, the next workflow run picks it up.
 - **AWS deploy role**: re-running `terraform apply` after any trust
   policy change updates the role in place; the ARN itself doesn't change
   unless the role is destroyed and recreated.
