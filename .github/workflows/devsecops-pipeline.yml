@@ -247,13 +247,13 @@ jobs:
         run: |
           mkdir -p checkov-results
           checkov --directory terraform --framework terraform --compact --quiet \
-            --output cli --output sarif --output-file-path console,checkov-results
+            --output cli --output sarif --output-file-path console,checkov-results/results.sarif
 
       - name: Upload checkov results to GitHub Security tab
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         if: always()
         with:
-          sarif_file: checkov-results/results_sarif.sarif
+          sarif_file: checkov-results/results.sarif
           category: checkov-terraform
 
       - name: Upload checkov results artifact
