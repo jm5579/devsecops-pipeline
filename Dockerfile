@@ -47,7 +47,15 @@ FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805b
 # SECURITY DECISION 1 (continued): pip is only needed to install packages,
 # which happens in the build stage. Uninstalling it from the runtime image
 # means its CVEs (pip has had several) are no longer shipped or scanned.
-RUN groupadd --gid 10001 appgroup \
+# SECURITY DECISION 2 (continued): apply Debian security updates published
+# since the pinned base image was built. Without this, a fix released a day
+# after the base image (e.g. libzstd1 CVE-2026-124851) keeps failing the
+# Trivy gate until upstream rebuilds. Trade-off: two builds of the same
+# commit can pick up different package patch versions.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 appgroup \
     && useradd --uid 10001 --gid appgroup --shell /usr/sbin/nologin --no-create-home appuser \
     && python -m pip uninstall --yes pip
 
