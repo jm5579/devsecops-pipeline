@@ -8,9 +8,10 @@
 #      has to scan.
 #   2. Minimal base image (python:3.12-slim) pinned by digest, plus the
 #      Debian security updates published since that digest was built.
-#   3. Dependencies installed only from requirements.txt, where every
-#      package is pinned to an exact version (`==`). Versions are pinned,
-#      hashes are not yet (see README.md > "Future improvements").
+#   3. Dependencies installed only from requirements.txt with
+#      --require-hashes: every package is pinned to an exact version and
+#      to the SHA-256 hashes of its files, so a substituted file or an
+#      unlisted package fails the build.
 #   4. A dedicated, unprivileged, non-root user runs the application -
 #      Trivy and CIS Docker Benchmark both flag containers that run as
 #      root (CWE-250: Execution with Unnecessary Privileges).
@@ -37,7 +38,7 @@ FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805b
 WORKDIR /build
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir --user -r requirements.txt
+RUN pip install --no-cache-dir --user --require-hashes -r requirements.txt
 
 # ---- Stage 2: runtime ---------------------------------------------------
 FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS runtime

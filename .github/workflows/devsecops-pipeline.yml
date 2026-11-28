@@ -55,7 +55,12 @@ jobs:
           python-version: ${{ env.PYTHON_VERSION }}
 
       - name: Install dependencies
-        run: pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt
+        # Two installs, because pip's hash-checking mode applies to a whole
+        # install: the app's hashed requirements first (enforced), then the
+        # test-only tools, which are not shipped in the image.
+        run: |
+          pip install --no-cache-dir --require-hashes -r requirements.txt
+          pip install --no-cache-dir -r requirements-dev.txt
 
       - name: Run unit tests
         env:
