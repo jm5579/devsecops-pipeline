@@ -16,18 +16,41 @@ from flask import Flask, jsonify, render_template, request
 
 app = Flask(__name__)
 
-# SECURITY DECISION: Flask's SECRET_KEY must never be hardcoded in source.
-# We read it from an environment variable injected at run time (a
-# Kubernetes Secret in the kind cluster, SSM Parameter Store via a systemd
-# EnvironmentFile on EC2). If the variable is absent (e.g. local dev), we fail
-# closed with a loud error rather than silently using a weak default,
-# which is itself a common CWE-798 (hardcoded credentials) finding.
-app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY")
-if not app.config["SECRET_KEY"]:
-    raise RuntimeError(
-        "FLASK_SECRET_KEY is not set. Refusing to start with a missing "
-        "or default secret key (see README > Supply Chain & Secrets)."
-    )
+
+def load_secret_key(environ=os.environ):
+    """
+    Return Flask's SECRET_KEY, preferring a mounted file over an env var.
+
+    SECURITY DECISION: Flask's SECRET_KEY must never be hardcoded in source.
+    The preferred source is a file named by FLASK_SECRET_KEY_FILE (a
+    Kubernetes Secret volume, or a root-provisioned file bind-mounted
+    read-only on EC2). A file is not visible in `docker inspect`, in
+    /proc/<pid>/environ, or to child processes the way an environment
+    variable is. FLASK_SECRET_KEY is still accepted for the CI scan
+    container and local runs.
+
+    If neither is set, or the file is empty, we fail closed with a loud
+    error rather than silently using a weak default, which is itself a
+    common CWE-798 (hardcoded credentials) finding.
+    """
+    path = environ.get("FLASK_SECRET_KEY_FILE")
+    if path:
+        try:
+            with open(path, encoding="utf-8") as secret_file:
+                key = secret_file.read().strip()
+        except OSError as exc:
+            raise RuntimeError(f"Cannot read FLASK_SECRET_KEY_FILE ({path}): {exc}") from exc
+    else:
+        key = environ.get("FLASK_SECRET_KEY", "")
+    if not key:
+        raise RuntimeError(
+            "No Flask secret key: set FLASK_SECRET_KEY_FILE or FLASK_SECRET_KEY. "
+            "Refusing to start with a missing or default secret key."
+        )
+    return key
+
+
+app.config["SECRET_KEY"] = load_secret_key()
 
 @app.after_request
 def add_security_headers(response):

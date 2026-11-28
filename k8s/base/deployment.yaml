@@ -5,13 +5,6 @@ metadata:
   name: secure-python-app
   labels:
     app.kubernetes.io/name: secure-python-app
-  annotations:
-    # Accepted risk, reviewed: the app reads FLASK_SECRET_KEY from an
-    # environment variable (the same contract as the EC2 deployment). The
-    # value comes from a Secret through secretKeyRef, never a literal in
-    # this file. Mounting it as a file instead is listed under README >
-    # Future improvements.
-    checkov.io/skip1: CKV_K8S_35=App reads its secret from an env var populated by secretKeyRef, same contract as the EC2 path
 spec:
   replicas: 2
   revisionHistoryLimit: 3
@@ -43,12 +36,13 @@ spec:
             - name: http
               containerPort: 8080
               protocol: TCP
+          # SECURITY DECISION: the secret is mounted as a read-only file, not
+          # passed as an environment variable. Env vars show up in
+          # `kubectl describe`-style tooling, /proc/<pid>/environ and child
+          # processes; a file in a Secret volume does not (checkov CKV_K8S_35).
           env:
-            - name: FLASK_SECRET_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: secure-python-app
-                  key: flask-secret-key
+            - name: FLASK_SECRET_KEY_FILE
+              value: /run/secrets/app/flask-secret-key
           # SECURITY DECISION: container hardening. No privilege
           # escalation (setuid binaries can't raise privileges), a
           # read-only root filesystem (an attacker can't drop or modify
@@ -86,8 +80,20 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: flask-secret
+              mountPath: /run/secrets/app
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir:
             medium: Memory
             sizeLimit: 16Mi
+        # Readable by the owner and group only (0440). The pod's fsGroup
+        # (10001) makes the app's group the file's group.
+        - name: flask-secret
+          secret:
+            secretName: secure-python-app
+            defaultMode: 0440
+            items:
+              - key: flask-secret-key
+                path: flask-secret-key
