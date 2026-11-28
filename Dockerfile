@@ -26,7 +26,7 @@
 #      filesystem is read-only with a small in-memory /tmp mounted.
 
 # ---- Stage 1: build ---------------------------------------------------
-FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS build
+FROM python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50 AS build
 # NOTE: pin the base image by digest, not just tag, so a tag can never be
 # silently repointed to a different (and potentially compromised) image -
 # this is the container-equivalent of pinning requirements.txt by version.
@@ -40,7 +40,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --user -r requirements.txt
 
 # ---- Stage 2: runtime ---------------------------------------------------
-FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS runtime
+FROM python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50 AS runtime
 
 # SECURITY DECISION 4: create an unprivileged, non-root user and group
 # with a fixed UID/GID (rather than a dynamically-assigned one) so file
