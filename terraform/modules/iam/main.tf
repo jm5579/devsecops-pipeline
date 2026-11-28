@@ -76,13 +76,14 @@ resource "aws_iam_role_policy" "ecr_pull" {
           "ecr:BatchCheckLayerAvailability",
         ]
 
+        # SECURITY DECISION: scoped to the one repository and pull-only.
+        # An earlier version also required aws:SourceVpc, but AWS only
+        # sets that key on requests that go through a VPC endpoint. This
+        # VPC reaches ECR through the NAT gateway, so the condition never
+        # matched and every pull was denied. Restoring a network condition
+        # would mean adding ECR interface endpoints (about $7 a month each)
+        # and conditioning on aws:SourceVpce.
         Resource = "arn:aws:ecr:${var.aws_region}:${data.aws_caller_identity.current.account_id}:repository/${var.ecr_repository_name}"
-
-        Condition = {
-          StringEquals = {
-            "aws:SourceVpc" = var.vpc_id
-          }
-        }
       }
     ]
   })
@@ -272,6 +273,16 @@ resource "aws_iam_role_policy" "github_actions_deploy" {
         Sid      = "SSMCommandStatus"
         Effect   = "Allow"
         Action   = ["ssm:GetCommandInvocation"]
+        Resource = "*"
+      },
+      {
+        # The deploy job looks up the instance ID so it can wait for the
+        # SSM command's result on that instance. DescribeInstances does not
+        # support resource-level permissions, so Resource must be "*"; it
+        # is read-only.
+        Sid      = "FindDeployTarget"
+        Effect   = "Allow"
+        Action   = ["ec2:DescribeInstances"]
         Resource = "*"
       }
     ]

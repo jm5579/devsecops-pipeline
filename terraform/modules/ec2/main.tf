@@ -91,16 +91,18 @@ resource "aws_instance" "app" {
     volume_type = "gp3"
   }
 
-  # SECURITY DECISION: user_data only installs the systemd unit and
-  # container runtime - it never contains AWS credentials, the Flask
-  # secret key, or any other sensitive value. FLASK_SECRET_KEY is
-  # delivered separately via an SSM Parameter Store SecureString that
-  # the systemd unit reads at start time (see README > GitHub Actions
-  # Secrets Configuration for the end-to-end secret flow).
-  user_data = templatefile("${path.module}/user_data.sh.tftpl", {
-    app_port   = var.app_port
-    aws_region = var.aws_region
-  })
+  # SECURITY DECISION: user_data only installs the container runtime and
+  # the systemd unit - it never contains AWS credentials, the Flask secret
+  # key, or any other sensitive value. FLASK_SECRET_KEY is fetched from SSM
+  # Parameter Store by deploy/ec2/deploy.sh on each deploy.
+  #
+  # The replace() strips carriage returns: on a Windows checkout the
+  # template and unit can have CRLF line endings, and a boot script with
+  # CRLF fails on its first line ("set -euo pipefail\r"). .gitattributes
+  # forces LF too; this is the second layer.
+  user_data = replace(templatefile("${path.module}/user_data.sh.tftpl", {
+    service_unit = file("${path.root}/../deploy/ec2/secure-python-app.service")
+  }), "\r", "")
 
   tags = {
     Name = "secure-python-app" # matched by the SSM deploy target in the GitHub Actions workflow
@@ -108,6 +110,12 @@ resource "aws_instance" "app" {
 
   lifecycle {
     create_before_destroy = true
+
+    # The app port is fixed at 8080 in the systemd unit and the Dockerfile.
+    precondition {
+      condition     = var.app_port == 8080
+      error_message = "app_port must be 8080 to match deploy/ec2/secure-python-app.service and the Dockerfile."
+    }
   }
 }
 

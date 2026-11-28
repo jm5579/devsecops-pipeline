@@ -135,7 +135,6 @@ module "iam" {
 
   name_prefix          = "secure-python-app"
   aws_region           = var.aws_region
-  vpc_id               = module.vpc.vpc_id
   artifact_bucket_name = module.artifact_bucket.bucket_id
   ecr_repository_name  = "secure-python-app"
   github_org           = var.github_org
@@ -179,7 +178,6 @@ module "ec2" {
   source = "./modules/ec2"
 
   name_prefix               = "secure-python-app"
-  aws_region                = var.aws_region
   vpc_id                    = module.vpc.vpc_id
   private_subnet_id         = module.vpc.private_subnet_ids[0]
   ingress_security_group_id = aws_security_group.ingress.id

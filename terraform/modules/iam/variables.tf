@@ -10,11 +10,6 @@ variable "aws_region" {
   type        = string
 }
 
-variable "vpc_id" {
-  description = "VPC ID used to scope the ECR pull condition key."
-  type        = string
-}
-
 variable "artifact_bucket_name" {
   description = "Name of the S3 artifact bucket the instance role may read/write under app-logs/*."
   type        = string

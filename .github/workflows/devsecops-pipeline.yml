@@ -559,6 +559,139 @@ jobs:
           retention-days: 30
 
   # ---------------------------------------------------------------------
+  # Stage 6b: EC2 rollout test - no AWS, no cost
+  # ---------------------------------------------------------------------
+  # Runs the real deploy/ec2/deploy.sh and the real systemd unit from
+  # deploy/ec2/ on this Ubuntu runner (which has systemd and Docker), with a
+  # local registry standing in for ECR. Only the two AWS calls the script
+  # makes - the ECR login token and the SSM secret fetch - are stubbed.
+  # What this can't cover: SSM delivery, IAM permissions and ECR auth.
+  ec2-rollout-test:
+    name: EC2 Rollout Test (systemd, no AWS)
+    needs: docker-build
+    runs-on: ubuntu-latest
+    env:
+      REGISTRY_IMAGE: registry:3.1.2@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download image artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: docker-image
+
+      - name: Load image
+        run: docker load -i image.tar
+
+      - name: Start a local registry in place of ECR
+        run: |
+          docker run -d --name registry -p 127.0.0.1:5000:5000 "$REGISTRY_IMAGE"
+          for i in $(seq 1 30); do curl -fs http://127.0.0.1:5000/v2/ > /dev/null && exit 0; sleep 1; done
+          echo "registry did not start" >&2; exit 1
+
+      - name: Push the app image and a deliberately broken one
+        id: images
+        run: |
+          digest_of() {
+            docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$1" \
+              | grep '^localhost:5000/secure-python-app@' | head -n 1 | cut -d@ -f2
+          }
+          docker tag "$IMAGE_NAME:$GITHUB_SHA" "localhost:5000/secure-python-app:$GITHUB_SHA"
+          docker push "localhost:5000/secure-python-app:$GITHUB_SHA"
+          GOOD="localhost:5000/secure-python-app@$(digest_of "localhost:5000/secure-python-app:$GITHUB_SHA")"
+
+          # The same image with a command that exits at once, so it can
+          # never pass the health check.
+          printf 'FROM %s\nCMD ["python", "-c", "raise SystemExit(1)"]\n' "$GOOD" \
+            | docker build -t localhost:5000/secure-python-app:broken -
+          docker push localhost:5000/secure-python-app:broken
+          BAD="localhost:5000/secure-python-app@$(digest_of localhost:5000/secure-python-app:broken)"
+
+          echo "good=$GOOD" >> "$GITHUB_OUTPUT"
+          echo "bad=$BAD" >> "$GITHUB_OUTPUT"
+          echo "good: $GOOD"; echo "bad:  $BAD"
+
+      - name: Install the systemd unit the EC2 instance uses
+        run: |
+          sudo install -m 0644 deploy/ec2/secure-python-app.service /etc/systemd/system/secure-python-app.service
+          sudo systemctl daemon-reload
+
+      - name: Stub the two AWS calls the deploy script makes
+        run: |
+          mkdir -p "$RUNNER_TEMP/aws-stub"
+          cat > "$RUNNER_TEMP/aws-stub/aws" <<'EOF'
+          #!/usr/bin/env bash
+          # Stand-in for the AWS CLI. ECR login and the SSM secret are the
+          # only parts of the rollout that need AWS.
+          case "$1 $2" in
+            "ecr get-login-password") echo "local-registry-needs-no-password" ;;
+            "ssm get-parameter")      openssl rand -hex 32 ;;
+            *) echo "unexpected aws call: $*" >&2; exit 1 ;;
+          esac
+          EOF
+          chmod +x "$RUNNER_TEMP/aws-stub/aws"
+
+      - name: Test 1 - deploy the good image
+        env:
+          GOOD: ${{ steps.images.outputs.good }}
+        run: |
+          sudo env "PATH=$RUNNER_TEMP/aws-stub:$PATH" IMAGE="$GOOD" AWS_REGION=ca-central-1 bash deploy/ec2/deploy.sh
+
+          echo "== the service runs the deployed digest and answers"
+          systemctl is-active secure-python-app.service
+          curl -fsS http://127.0.0.1:8080/healthz; echo
+          [ "$(docker inspect -f '{{.Config.Image}}' secure-python-app)" = "$GOOD" ]
+
+          echo "== the container is hardened like the Kubernetes pods"
+          [ "$(docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' secure-python-app)" = "true" ]
+          docker inspect -f '{{json .HostConfig.CapDrop}}' secure-python-app | grep -q '"ALL"'
+          docker inspect -f '{{json .HostConfig.SecurityOpt}}' secure-python-app | grep -q 'no-new-privileges'
+          [ "$(docker inspect -f '{{.Config.User}}' secure-python-app)" = "10001:10001" ]
+
+          echo "== the secret is a 0400 file owned by the container user, not an env var"
+          [ "$(sudo stat -c '%u %a' /etc/secure-python-app/flask-secret-key)" = "10001 400" ]
+          docker inspect -f '{{json .Config.Env}}' secure-python-app | grep -q 'FLASK_SECRET_KEY_FILE='
+          # (an explicit if, because `set -e` ignores a failing `! cmd`)
+          if docker inspect -f '{{json .Config.Env}}' secure-python-app | grep -q '"FLASK_SECRET_KEY='; then
+            echo "FAIL: the secret value is in the container's environment"; exit 1
+          fi
+          echo "PASS: good image deployed and hardened"
+
+      - name: Test 2 - a broken image is rolled back automatically
+        env:
+          GOOD: ${{ steps.images.outputs.good }}
+          BAD: ${{ steps.images.outputs.bad }}
+        run: |
+          set +e
+          sudo env "PATH=$RUNNER_TEMP/aws-stub:$PATH" IMAGE="$BAD" AWS_REGION=ca-central-1 bash deploy/ec2/deploy.sh
+          RC=$?
+          set -e
+          [ "$RC" -ne 0 ] || { echo "FAIL: deploying a broken image reported success"; exit 1; }
+          grep -qx "IMAGE=$GOOD" /etc/secure-python-app/image.env
+          [ "$(docker inspect -f '{{.Config.Image}}' secure-python-app)" = "$GOOD" ]
+          curl -fsS http://127.0.0.1:8080/healthz; echo
+          echo "PASS: deploy failed (exit $RC) and the previous image is serving again"
+
+      - name: Test 3 - an image referenced by tag is refused
+        run: |
+          set +e
+          sudo env "PATH=$RUNNER_TEMP/aws-stub:$PATH" IMAGE="localhost:5000/secure-python-app:$GITHUB_SHA" \
+            AWS_REGION=ca-central-1 bash deploy/ec2/deploy.sh
+          RC=$?
+          set -e
+          [ "$RC" -eq 2 ] || { echo "FAIL: expected exit 2 for a tag reference, got $RC"; exit 1; }
+          echo "PASS: tag reference refused before anything changed"
+
+      - name: Show service logs on failure
+        if: failure()
+        run: |
+          sudo journalctl -u secure-python-app.service -n 100 --no-pager || true
+          docker ps -a
+
+  # ---------------------------------------------------------------------
   # Stage 7: Publish, sign and attest the image - only after every gate
   # ---------------------------------------------------------------------
   publish-sign:
@@ -923,7 +1056,7 @@ jobs:
   # ---------------------------------------------------------------------
   deploy:
     name: Deploy to AWS EC2
-    needs: [codeql-sast, dependency-scan, iac-scan, trivy-container-scan, zap-dast-scan, security-report]
+    needs: [codeql-sast, dependency-scan, iac-scan, trivy-container-scan, zap-dast-scan, ec2-rollout-test, security-report]
     # SECURITY DECISION: this `needs` list is the actual enforcement
     # mechanism for "deploy only if all security gates pass." GitHub
     # Actions will not start this job unless every job listed here
@@ -934,8 +1067,8 @@ jobs:
     # gateway and instance, so this job also requires the repository
     # variable EC2_DEPLOY_ENABLED to be "true". Without it the job is
     # skipped instead of failing against infrastructure that doesn't exist.
-    # See README > "EC2 deployment status" for known issues to fix before
-    # turning it back on.
+    # The rollout logic itself is tested on every run by ec2-rollout-test
+    # (see README > "EC2 deployment status").
     if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.EC2_DEPLOY_ENABLED == 'true'
     runs-on: ubuntu-latest
     environment: production # SECURITY DECISION: enables required manual reviewers / branch protection in repo settings
@@ -972,24 +1105,67 @@ jobs:
         id: ecr-login
         uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
 
+      # The ECR repository has immutable tags, so the SHA tag can't be
+      # repointed. The deploy still uses the digest the push returned.
       - name: Tag and push image to ECR
+        id: ecr-push
         env:
           ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
         run: |
-          docker tag ${{ env.IMAGE_NAME }}:${{ github.sha }} "$ECR_REGISTRY/${{ env.IMAGE_NAME }}:${{ github.sha }}"
-          docker push "$ECR_REGISTRY/${{ env.IMAGE_NAME }}:${{ github.sha }}"
+          REF="$ECR_REGISTRY/$IMAGE_NAME:$GITHUB_SHA"
+          docker tag "$IMAGE_NAME:$GITHUB_SHA" "$REF"
+          docker push "$REF"
+          DIGEST=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$REF" \
+                   | grep "^$ECR_REGISTRY/$IMAGE_NAME@" | head -n 1 | cut -d@ -f2)
+          test -n "$DIGEST"
+          echo "image=$ECR_REGISTRY/$IMAGE_NAME@$DIGEST" >> "$GITHUB_OUTPUT"
 
-      - name: Deploy to EC2 via SSM (no SSH keys required)
+      # SECURITY DECISION: deployment uses AWS Systems Manager Run Command
+      # over the IAM-authenticated SSM channel instead of SSH. The instance
+      # has no inbound SSH port and no key pair. The script it runs is
+      # deploy/ec2/deploy.sh from this commit (base64-encoded so no quoting
+      # can mangle it), the same script the ec2-rollout-test job exercises.
+      # The job waits for the command's real result and fails if the
+      # instance didn't deploy, instead of reporting success as soon as the
+      # command is queued.
+      - name: Deploy to EC2 via SSM and wait for the result
         env:
-          ECR_REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          IMAGE_REF: ${{ steps.ecr-push.outputs.image }}
         run: |
-          # SECURITY DECISION: deployment uses AWS Systems Manager
-          # Run Command over the private, IAM-authenticated SSM channel
-          # instead of SSH. The EC2 instance has no inbound SSH port and no
-          # key pair.
-          aws ssm send-command \
-            --document-name "AWS-RunShellScript" \
-            --targets "Key=tag:Name,Values=secure-python-app" \
-            --parameters commands="[\"docker pull $ECR_REGISTRY/${{ env.IMAGE_NAME }}:${{ github.sha }}\",\"systemctl restart secure-python-app.service\"]" \
-            --comment "Automated deploy from GitHub Actions run ${{ github.run_id }}" \
-            --region ${{ env.AWS_REGION }}
+          INSTANCE_ID=$(aws ec2 describe-instances \
+            --filters Name=tag:Name,Values=secure-python-app Name=instance-state-name,Values=running \
+            --query 'Reservations[0].Instances[0].InstanceId' --output text)
+          if [ -z "$INSTANCE_ID" ] || [ "$INSTANCE_ID" = "None" ]; then
+            echo "No running instance tagged Name=secure-python-app" >&2
+            exit 1
+          fi
+
+          SCRIPT_B64=$(base64 -w0 deploy/ec2/deploy.sh)
+          PARAMS=$(jq -n --arg b64 "$SCRIPT_B64" --arg img "$IMAGE_REF" --arg region "$AWS_REGION" '{
+            commands: [
+              "echo \($b64) | base64 -d > /tmp/secure-python-app-deploy.sh",
+              "IMAGE=\($img) AWS_REGION=\($region) bash /tmp/secure-python-app-deploy.sh"
+            ],
+            executionTimeout: ["600"]
+          }')
+
+          CMD_ID=$(aws ssm send-command --document-name AWS-RunShellScript \
+            --instance-ids "$INSTANCE_ID" --parameters "$PARAMS" \
+            --comment "Deploy $GITHUB_SHA from run $GITHUB_RUN_ID" \
+            --query Command.CommandId --output text)
+          echo "SSM command $CMD_ID sent to $INSTANCE_ID"
+
+          STATUS=Pending
+          for _ in $(seq 1 120); do
+            STATUS=$(aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+                       --query Status --output text 2>/dev/null || echo Pending)
+            case "$STATUS" in
+              Success|Failed|Cancelled|TimedOut|Undeliverable|Terminated) break ;;
+            esac
+            sleep 5
+          done
+
+          aws ssm get-command-invocation --command-id "$CMD_ID" --instance-id "$INSTANCE_ID" \
+            --query '[StandardOutputContent, StandardErrorContent]' --output text || true
+          echo "SSM command status: $STATUS"
+          [ "$STATUS" = "Success" ]

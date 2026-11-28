@@ -1,0 +1,40 @@
+# deploy/ec2/secure-python-app.service
+#
+# systemd unit for the app on the EC2 host. Terraform installs this exact
+# file through user_data, and the ec2-rollout-test CI job installs the same
+# file on the runner, so what CI tests is what the instance runs.
+#
+# The image to run is NOT hardcoded. deploy/ec2/deploy.sh writes
+#   IMAGE=<registry>/secure-python-app@sha256:<digest>
+# to /etc/secure-python-app/image.env and restarts this service. Until the
+# first deploy writes that file, the service is skipped instead of failing.
+
+[Unit]
+Description=Secure Python App container
+After=docker.service
+Requires=docker.service
+ConditionPathExists=/etc/secure-python-app/image.env
+
+[Service]
+EnvironmentFile=/etc/secure-python-app/image.env
+ExecStartPre=-/usr/bin/docker rm -f secure-python-app
+# SECURITY DECISION: the same hardening as the Kubernetes manifests -
+# read-only root filesystem with a small /tmp, every capability dropped, no
+# privilege escalation, non-root UID, memory/CPU/process limits. The secret
+# is bind-mounted read-only as a file, so it never appears in
+# `docker inspect` the way an -e variable would.
+ExecStart=/usr/bin/docker run --rm --name secure-python-app \
+  --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+  --cap-drop ALL --security-opt no-new-privileges \
+  --user 10001:10001 \
+  --memory 256m --cpus 0.5 --pids-limit 128 \
+  --mount type=bind,source=/etc/secure-python-app/flask-secret-key,target=/run/secrets/app/flask-secret-key,readonly \
+  -e FLASK_SECRET_KEY_FILE=/run/secrets/app/flask-secret-key \
+  -p 8080:8080 \
+  ${IMAGE}
+ExecStop=/usr/bin/docker stop secure-python-app
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

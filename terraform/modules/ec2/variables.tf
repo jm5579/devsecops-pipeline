@@ -5,11 +5,6 @@ variable "name_prefix" {
   type        = string
 }
 
-variable "aws_region" {
-  description = "AWS region, passed into user_data for the SSM parameter fetch."
-  type        = string
-}
-
 variable "vpc_id" {
   description = "VPC ID the security group belongs to."
   type        = string
