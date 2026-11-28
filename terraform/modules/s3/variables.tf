@@ -17,6 +17,12 @@ variable "enable_access_logging" {
   default     = false
 }
 
+variable "cloudtrail_trail_arn" {
+  description = "If set, the bucket's KMS key policy lets CloudTrail encrypt log files for this trail ARN only."
+  type        = string
+  default     = null
+}
+
 variable "manage_bucket_policy" {
   description = "Whether this module should create its default TLS-enforcement bucket policy."
   type        = bool

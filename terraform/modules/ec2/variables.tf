@@ -35,6 +35,11 @@ variable "app_port" {
   type        = number
 }
 
+variable "cloudtrail_kms_key_arn" {
+  description = "KMS key ARN CloudTrail encrypts log files with. Its key policy must allow CloudTrail (see modules/s3)."
+  type        = string
+}
+
 variable "cloudtrail_bucket_id" {
   description = "S3 bucket ID (with an appropriate CloudTrail bucket policy) that CloudTrail delivers logs to."
   type        = string

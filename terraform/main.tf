@@ -8,6 +8,12 @@
 
 data "aws_caller_identity" "current" {}
 
+locals {
+  # One definition of the trail ARN, used by the bucket policy, the KMS key
+  # policy and (by name) the trail itself in modules/ec2.
+  cloudtrail_trail_arn = "arn:aws:cloudtrail:${var.aws_region}:${data.aws_caller_identity.current.account_id}:trail/secure-python-app-trail"
+}
+
 resource "aws_ecr_repository" "app" {
   name                 = "secure-python-app"
   image_tag_mutability = "IMMUTABLE"
@@ -53,6 +59,7 @@ module "cloudtrail_bucket" {
 
   bucket_name          = "${var.artifact_bucket_name}-cloudtrail"
   manage_bucket_policy = false
+  cloudtrail_trail_arn = local.cloudtrail_trail_arn # lets CloudTrail use this bucket's KMS key, for this trail only
 
   # SECURITY DECISION: no access_log_bucket_id is passed here - a bucket
   # cannot log to itself, and this bucket exists specifically to receive
@@ -103,7 +110,7 @@ resource "aws_s3_bucket_policy" "cloudtrail_delivery" {
 
         Condition = {
           StringEquals = {
-            "aws:SourceArn" = "arn:aws:cloudtrail:${var.aws_region}:${data.aws_caller_identity.current.account_id}:trail/secure-python-app-trail"
+            "aws:SourceArn" = local.cloudtrail_trail_arn
           }
         }
       },
@@ -122,7 +129,7 @@ resource "aws_s3_bucket_policy" "cloudtrail_delivery" {
         Condition = {
           StringEquals = {
             "s3:x-amz-acl"  = "bucket-owner-full-control"
-            "aws:SourceArn" = "arn:aws:cloudtrail:${var.aws_region}:${data.aws_caller_identity.current.account_id}:trail/secure-python-app-trail"
+            "aws:SourceArn" = local.cloudtrail_trail_arn
           }
         }
       },
@@ -185,6 +192,7 @@ module "ec2" {
   instance_type             = var.instance_type
   app_port                  = var.app_port
   cloudtrail_bucket_id      = module.cloudtrail_bucket.bucket_id
+  cloudtrail_kms_key_arn    = module.cloudtrail_bucket.kms_key_arn
 }
 
 # SECURITY DECISION: the Flask secret key lives only in SSM Parameter

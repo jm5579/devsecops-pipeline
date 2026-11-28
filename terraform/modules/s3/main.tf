@@ -6,11 +6,64 @@
 # reflecting how a federally regulated financial institution would
 # expect any data-at-rest bucket to be configured by default.
 
+data "aws_caller_identity" "current" {}
+
+locals {
+  account_id = data.aws_caller_identity.current.account_id
+
+  # The AWS default key policy, written out: the account administers the
+  # key and IAM policies decide who may use it. Keeping the account root as
+  # administrator is what stops a key policy mistake from locking everyone
+  # out of the key.
+  kms_admin_statement = {
+    Sid       = "EnableAccountAdministration"
+    Effect    = "Allow"
+    Principal = { AWS = "arn:aws:iam::${local.account_id}:root" }
+    Action    = "kms:*"
+    Resource  = "*"
+  }
+
+  # SECURITY DECISION: for the CloudTrail bucket's key, CloudTrail may
+  # generate data keys only on behalf of THIS trail (aws:SourceArn) and only
+  # with CloudTrail's encryption context for this account, which stops the
+  # service from being used as a confused deputy for another trail.
+  kms_policy = var.cloudtrail_trail_arn == null ? jsonencode({
+    Version   = "2012-10-17"
+    Statement = [local.kms_admin_statement]
+    }) : jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      local.kms_admin_statement,
+      {
+        Sid       = "AllowCloudTrailToEncryptLogs"
+        Effect    = "Allow"
+        Principal = { Service = "cloudtrail.amazonaws.com" }
+        Action    = "kms:GenerateDataKey*"
+        Resource  = "*"
+        Condition = {
+          StringEquals = { "aws:SourceArn" = var.cloudtrail_trail_arn }
+          StringLike   = { "kms:EncryptionContext:aws:cloudtrail:arn" = "arn:aws:cloudtrail:*:${local.account_id}:trail/*" }
+        }
+      },
+      {
+        Sid       = "AllowCloudTrailToDescribeKey"
+        Effect    = "Allow"
+        Principal = { Service = "cloudtrail.amazonaws.com" }
+        Action    = "kms:DescribeKey"
+        Resource  = "*"
+        Condition = {
+          StringEquals = { "aws:SourceArn" = var.cloudtrail_trail_arn }
+        }
+      },
+    ]
+  })
+}
+
 resource "aws_kms_key" "s3" {
-  #checkov:skip=CKV2_AWS_64:Uses the AWS default key policy (the account administers the key and IAM policies grant use). A least-privilege key policy is deferred until it can be tested against a live CloudTrail delivery.
   description             = "KMS key for ${var.bucket_name} server-side encryption"
   deletion_window_in_days = 30
   enable_key_rotation     = true # SECURITY DECISION: automatic yearly key rotation without re-encrypting existing data
+  policy                  = local.kms_policy
 
   tags = {
     Name = "${var.bucket_name}-kms-key"

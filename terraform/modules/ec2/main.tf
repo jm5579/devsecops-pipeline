@@ -122,13 +122,16 @@ resource "aws_instance" "app" {
 # ---- CloudTrail ----------------------------------------------------------
 resource "aws_cloudtrail" "main" {
   #checkov:skip=CKV_AWS_252:No subscriber for per-delivery SNS notifications in this project. Alerting on CloudTrail events is listed under README > Future improvements.
-  #checkov:skip=CKV_AWS_35:Log files land in a bucket whose default encryption is SSE-KMS with a customer-managed key. A trail-level key needs a key policy granting CloudTrail, which is deferred until it can be tested against a live trail.
   #checkov:skip=CKV2_AWS_10:S3 with log file validation is the system of record. Streaming to CloudWatch Logs for real-time alerting adds ingestion cost and is listed under README > Future improvements.
   name                          = "${var.name_prefix}-trail"
   s3_bucket_name                = var.cloudtrail_bucket_id
   include_global_service_events = true
   is_multi_region_trail         = true # SECURITY DECISION: captures API activity in every region, not just the one this app is deployed to
   enable_log_file_validation    = true # SECURITY DECISION: cryptographically detects any tampering with delivered log files
+  # SECURITY DECISION: CloudTrail encrypts each log file with the
+  # CloudTrail bucket's customer-managed KMS key. That key's policy grants
+  # CloudTrail kms:GenerateDataKey* for this trail only (modules/s3).
+  kms_key_id = var.cloudtrail_kms_key_arn
 
   event_selector {
     read_write_type           = "All"
