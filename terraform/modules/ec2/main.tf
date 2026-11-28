@@ -65,11 +65,13 @@ resource "aws_security_group_rule" "app_egress_https" {
 }
 
 resource "aws_instance" "app" {
+  #checkov:skip=CKV_AWS_126:Detailed (1-minute) monitoring costs extra per instance. Basic 5-minute metrics are enough for a single portfolio instance.
   ami                    = data.aws_ami.amazon_linux.id
   instance_type          = var.instance_type
   subnet_id              = var.private_subnet_id
   vpc_security_group_ids = [aws_security_group.app.id]
   iam_instance_profile   = var.iam_instance_profile_name
+  ebs_optimized          = true # t3 instances are EBS-optimized at no extra cost; stated explicitly (checkov CKV_AWS_135)
 
   # SECURITY DECISION: no `key_name` is set - there is intentionally no
   # SSH key pair associated with this instance. Combined with the
@@ -111,6 +113,9 @@ resource "aws_instance" "app" {
 
 # ---- CloudTrail ----------------------------------------------------------
 resource "aws_cloudtrail" "main" {
+  #checkov:skip=CKV_AWS_252:No subscriber for per-delivery SNS notifications in this project. Alerting on CloudTrail events is listed under README > Future improvements.
+  #checkov:skip=CKV_AWS_35:Log files land in a bucket whose default encryption is SSE-KMS with a customer-managed key. A trail-level key needs a key policy granting CloudTrail, which is deferred until it can be tested against a live trail.
+  #checkov:skip=CKV2_AWS_10:S3 with log file validation is the system of record. Streaming to CloudWatch Logs for real-time alerting adds ingestion cost and is listed under README > Future improvements.
   name                          = "${var.name_prefix}-trail"
   s3_bucket_name                = var.cloudtrail_bucket_id
   include_global_service_events = true

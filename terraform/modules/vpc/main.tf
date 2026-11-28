@@ -7,10 +7,6 @@
 # only via whatever load-balancing/ingress path the private subnet route
 # table permits, never a direct public IP on the instance itself.
 
-data "aws_availability_zones" "available" {
-  state = "available"
-}
-
 resource "aws_vpc" "main" {
   cidr_block           = var.vpc_cidr
   enable_dns_support   = true
@@ -18,6 +14,19 @@ resource "aws_vpc" "main" {
 
   tags = {
     Name = "${var.name_prefix}-vpc"
+  }
+}
+
+# SECURITY DECISION: every VPC comes with a default security group that
+# allows all traffic between its members and all outbound traffic. Nothing
+# in this project uses it, so Terraform takes ownership of it and removes
+# every rule. Any resource that accidentally lands in it gets no network
+# access instead of open access (checkov CKV2_AWS_12).
+resource "aws_default_security_group" "default" {
+  vpc_id = aws_vpc.main.id
+
+  tags = {
+    Name = "${var.name_prefix}-default-sg-locked"
   }
 }
 
@@ -31,11 +40,14 @@ resource "aws_internet_gateway" "main" {
 
 # ---- Public subnets --------------------------------------------------
 resource "aws_subnet" "public" {
-  count                   = length(var.public_subnet_cidrs)
-  vpc_id                  = aws_vpc.main.id
-  cidr_block              = var.public_subnet_cidrs[count.index]
-  availability_zone       = var.availability_zones[count.index]
-  map_public_ip_on_launch = true # SECURITY DECISION: only public subnets auto-assign public IPs; private never do
+  count             = length(var.public_subnet_cidrs)
+  vpc_id            = aws_vpc.main.id
+  cidr_block        = var.public_subnet_cidrs[count.index]
+  availability_zone = var.availability_zones[count.index]
+  # SECURITY DECISION: the only thing in the public subnets is the NAT
+  # gateway, which uses its own Elastic IP. Nothing needs an automatic
+  # public IP, so none is handed out (checkov CKV_AWS_130).
+  map_public_ip_on_launch = false
 
   tags = {
     Name = "${var.name_prefix}-public-${var.availability_zones[count.index]}"
@@ -137,8 +149,9 @@ resource "aws_flow_log" "main" {
 }
 
 resource "aws_cloudwatch_log_group" "flow_logs" {
+  #checkov:skip=CKV_AWS_158:Log group uses CloudWatch's default service-side encryption. A customer-managed KMS key ($1 per month plus a key policy granting the logs service) is deferred until the stack is redeployed and can be tested.
   name              = "/aws/vpc/${var.name_prefix}-flow-logs"
-  retention_in_days = 90 # SECURITY DECISION: aligns with the 90-day audit retention used for the CI security report artifact
+  retention_in_days = 365 # SECURITY DECISION: one year of network evidence, a common audit retention requirement (checkov CKV_AWS_338)
 }
 
 resource "aws_iam_role" "flow_logs" {

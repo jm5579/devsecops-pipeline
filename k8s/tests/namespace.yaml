@@ -1,0 +1,11 @@
+# k8s/tests/namespace.yaml
+#
+# Namespace for the CI test clients. It enforces Pod Security "restricted"
+# too, so the test pods are held to the same rules as the app.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: smoke-test
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: v1.37

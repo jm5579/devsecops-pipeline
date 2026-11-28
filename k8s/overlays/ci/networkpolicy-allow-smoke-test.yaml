@@ -1,0 +1,28 @@
+# k8s/overlays/ci/networkpolicy-allow-smoke-test.yaml
+#
+# The only client allowed to reach the app in CI: pods labelled
+# app.kubernetes.io/name=smoke-test-client in the smoke-test namespace.
+# Both conditions sit in the same `from` entry, so they must BOTH match -
+# a pod in that namespace without the label is still blocked, and CI
+# proves it with a negative test.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-ingress-from-smoke-test
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: secure-python-app
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: smoke-test
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: smoke-test-client
+      ports:
+        - protocol: TCP
+          port: 8080

@@ -1,15 +1,16 @@
 # Dockerfile
 #
 # SECURITY DECISION SUMMARY (each numbered decision is referenced inline
-# below and explained in full in README.md > "Pipeline Stages" and
-# "Supply Chain Security"):
+# below and explained in README.md > "Supply chain security" and
+# "Kubernetes deployment"):
 #   1. Multi-stage build - the final image contains no compilers, build
-#      tools, or pip cache, shrinking the attack surface Trivy has to scan.
-#   2. Minimal, pinned base image (python:3.12-slim, not `latest`) so the
-#      base OS package set - and therefore the CVE surface - is as small
-#      and as reproducible as possible.
-#   3. Dependencies installed from the pinned requirements.txt only, with
-#      pip's hash/version pinning enforced by the exact `==` pins upstream.
+#      tools, pip cache or pip itself, shrinking the attack surface Trivy
+#      has to scan.
+#   2. Minimal base image (python:3.12-slim) pinned by digest, plus the
+#      Debian security updates published since that digest was built.
+#   3. Dependencies installed only from requirements.txt, where every
+#      package is pinned to an exact version (`==`). Versions are pinned,
+#      hashes are not yet (see README.md > "Future improvements").
 #   4. A dedicated, unprivileged, non-root user runs the application -
 #      Trivy and CIS Docker Benchmark both flag containers that run as
 #      root (CWE-250: Execution with Unnecessary Privileges).
@@ -18,19 +19,20 @@
 #      variables / an env-file, never via ENV in this Dockerfile, ARG,
 #      or COPY of a .env file - `.dockerignore` also excludes .env, .git,
 #      and Terraform state so they can never end up in the build context.
-#   6. HEALTHCHECK lets the orchestrator (and load balancer target group)
-#      detect an unhealthy container automatically.
-#   7. Read-only root filesystem friendliness: the app writes nothing to
-#      disk at runtime, so the container can run with --read-only.
+#   6. HEALTHCHECK lets Docker detect an unhealthy container. Kubernetes
+#      ignores it and uses the probes in k8s/base/deployment.yaml instead.
+#   7. Read-only root filesystem: the only thing written at runtime is
+#      Gunicorn's worker heartbeat file in /tmp, so in Kubernetes the root
+#      filesystem is read-only with a small in-memory /tmp mounted.
 
 # ---- Stage 1: build ---------------------------------------------------
-FROM python:3.12-slim@sha256:423ed6ab25b1921a477529254bfeeabf5855151dc2c3141699a1bfc852199fbf AS build
+FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS build
 # NOTE: pin the base image by digest, not just tag, so a tag can never be
 # silently repointed to a different (and potentially compromised) image -
 # this is the container-equivalent of pinning requirements.txt by version.
-# Replace the digest above with the current official digest for your
-# target python:3.12-slim release before first build:
-#   docker pull python:3.12-slim && docker inspect --format='{{index .RepoDigests 0}}' python:3.12-slim
+# The digest above is the multi-arch index for python:3.12-slim
+# (Python 3.12.16, published 2026-11-24). To move to a newer build:
+#   docker buildx imagetools inspect python:3.12-slim --format '{{.Manifest.Digest}}'
 
 WORKDIR /build
 
@@ -38,14 +40,26 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --user -r requirements.txt
 
 # ---- Stage 2: runtime ---------------------------------------------------
-FROM python:3.12-slim@sha256:423ed6ab25b1921a477529254bfeeabf5855151dc2c3141699a1bfc852199fbf AS runtime
+FROM python:3.12-slim@sha256:191083cdf6c7bda8c76158983163ead5d5cf7b77cf3033e805bb0f5296f51b4b AS runtime
 
 # SECURITY DECISION 4: create an unprivileged, non-root user and group
 # with a fixed UID/GID (rather than a dynamically-assigned one) so file
 # ownership is deterministic across builds and the container never runs
 # as UID 0.
-RUN groupadd --gid 10001 appgroup \
-    && useradd --uid 10001 --gid appgroup --shell /usr/sbin/nologin --no-create-home appuser
+# SECURITY DECISION 1 (continued): pip is only needed to install packages,
+# which happens in the build stage. Uninstalling it from the runtime image
+# means its CVEs (pip has had several) are no longer shipped or scanned.
+# SECURITY DECISION 2 (continued): apply Debian security updates published
+# since the pinned base image was built. Without this, a fix released a day
+# after the base image (e.g. libzstd1 CVE-2026-124851) keeps failing the
+# Trivy gate until upstream rebuilds. Trade-off: two builds of the same
+# commit can pick up different package patch versions.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 appgroup \
+    && useradd --uid 10001 --gid appgroup --shell /usr/sbin/nologin --no-create-home appuser \
+    && python -m pip uninstall --yes pip
 
 WORKDIR /app
 
@@ -61,16 +75,18 @@ RUN chown -R appuser:appgroup /app /home/appuser/.local
 ENV PATH="/home/appuser/.local/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
-# SECURITY DECISION: no FLASK_SECRET_KEY, AWS credentials, or Snyk tokens
-# are ever set here. They are supplied at container run time by the
-# orchestrator (systemd EnvironmentFile on the EC2 host, populated from
-# values that originate in GitHub Actions secrets - see
-# .github/workflows/devsecops-pipeline.yml and README.md > "GitHub
-# Actions Secrets Configuration").
+# SECURITY DECISION: no FLASK_SECRET_KEY or other credential is ever set
+# here. It is supplied at container run time: from a Kubernetes Secret in
+# the kind cluster, from a GitHub Actions secret for the ZAP scan
+# container, and from SSM Parameter Store through a systemd
+# EnvironmentFile on the EC2 host (see docs/SECRETS.md).
 
 # SECURITY DECISION 4 (continued): drop root privileges for every
-# subsequent instruction and for the running container.
-USER appuser
+# subsequent instruction and for the running container. The numeric
+# UID:GID (rather than the name "appuser") lets Kubernetes verify
+# runAsNonRoot from the image metadata alone - with a user NAME it cannot
+# tell whether that name maps to UID 0, and refuses to start the pod.
+USER 10001:10001
 
 EXPOSE 8080
 

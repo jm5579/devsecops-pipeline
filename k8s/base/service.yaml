@@ -1,0 +1,18 @@
+# k8s/base/service.yaml
+#
+# ClusterIP only: the app is not exposed outside the cluster.
+apiVersion: v1
+kind: Service
+metadata:
+  name: secure-python-app
+  labels:
+    app.kubernetes.io/name: secure-python-app
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: secure-python-app
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+      protocol: TCP

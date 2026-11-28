@@ -1,0 +1,65 @@
+# k8s/tests/smoke-test-job.yaml
+#
+# In-cluster smoke test. Runs as the one client the CI NetworkPolicy allows
+# (label app.kubernetes.io/name=smoke-test-client in namespace smoke-test)
+# and fails the Job, and therefore the pipeline, if any check fails.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: smoke-test
+  namespace: smoke-test
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 120
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: smoke-test-client
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100 # curl_user in the curlimages/curl image
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: curl
+          image: curlimages/curl:8.23.0@sha256:3fb7e13e5d179a845c97d78204f3f1064d1907037f26a3ebf91710571151fd93
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              BASE="http://secure-python-app.secure-python-app.svc.cluster.local"
+
+              echo "== 1. /healthz returns status ok"
+              curl -fsS --max-time 10 "$BASE/healthz" | tee /dev/stderr | grep -Eq '"status": ?"ok"'
+
+              echo "== 2. security headers are present on /"
+              HEADERS=$(curl -fsS --max-time 10 -D - -o /dev/null "$BASE/")
+              for h in content-security-policy x-frame-options x-content-type-options cache-control; do
+                echo "$HEADERS" | grep -qi "^$h:" || { echo "missing header: $h"; exit 1; }
+                echo "   $h: present"
+              done
+
+              echo "== 3. /lookup resolves an in-cluster name (proves the DNS egress rule works)"
+              curl -fsS --max-time 10 "$BASE/lookup?host=kubernetes.default.svc.cluster.local" | tee /dev/stderr | grep -q '"ip_address"'
+
+              echo "== 4. the removed /diagnostics endpoint returns 404"
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$BASE/diagnostics?host=127.0.0.1")
+              [ "$code" = "404" ] || { echo "expected 404, got $code"; exit 1; }
+
+              echo "ALL SMOKE TESTS PASSED"

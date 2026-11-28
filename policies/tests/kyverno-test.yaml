@@ -1,0 +1,32 @@
+# policies/tests/kyverno-test.yaml
+#
+# Offline unit tests for the hardening policy: `kyverno test policies/tests`.
+# Each bad pod breaks exactly one rule, so a regression in any single
+# expression shows up as a failed test. (The signature policy needs network
+# access to the registry and Sigstore, so it is tested live in the kind
+# cluster instead.)
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: require-pod-hardening
+policies:
+  - ../require-pod-hardening.yaml
+resources:
+  - pods.yaml
+results:
+  - isValidatingPolicy: true
+    kind: Pod
+    policy: require-pod-hardening
+    resources:
+      - hardened-pod
+    result: pass
+  - isValidatingPolicy: true
+    kind: Pod
+    policy: require-pod-hardening
+    resources:
+      - runs-as-root
+      - allows-privilege-escalation
+      - writable-root-filesystem
+      - keeps-capabilities
+      - no-resource-limits
+    result: fail

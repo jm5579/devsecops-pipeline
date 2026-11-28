@@ -47,7 +47,9 @@ override.tf.json
 *_override.tf.json
 .terraformrc
 terraform.rc
-.terraform.lock.hcl
+# NOTE: .terraform.lock.hcl is deliberately NOT ignored. It pins the exact
+# provider version and its checksums, so CI and every clone install the
+# same provider build and refuse one whose checksum doesn't match.
 
 # ---- Editor / OS ------------------------------------------------------------
 .DS_Store
@@ -57,3 +59,8 @@ terraform.rc
 # ---- Pipeline artifacts (generated, not source) ----------------------------
 security-reports/
 *.sarif
+
+# ---- Terraform plan files ---------------------------------------------------
+# SECURITY DECISION: a saved plan embeds a snapshot of prior state (account
+# IDs, ARNs, sometimes sensitive values) and must never be committed.
+*.tfplan

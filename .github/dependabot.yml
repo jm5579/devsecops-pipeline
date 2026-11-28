@@ -1,0 +1,38 @@
+# .github/dependabot.yml
+#
+# SECURITY DECISION: everything in this repo is pinned - actions to commit
+# SHAs, Python packages to exact versions, the base image to a digest and
+# the Terraform provider through the lock file. Pinning stops silent
+# changes but also stops updates, so Dependabot opens a weekly pull request
+# for each ecosystem, and every update goes through the same pipeline gates
+# as any other change. For SHA-pinned actions, Dependabot bumps the SHA and
+# the version comment together.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: terraform
+    directories:
+      - /terraform
+      - /terraform/bootstrap
+    schedule:
+      interval: weekly
