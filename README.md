@@ -37,6 +37,7 @@ flowchart TD
     B --> G[Docker build<br/>Syft CycloneDX SBOM]
     G --> H[Trivy image scan]
     H --> I[OWASP ZAP baseline scan]
+    G --> T[EC2 rollout test<br/>real deploy script + systemd unit<br/>local registry, no AWS]
     C --> J{All gates passed?}
     D --> J
     E --> J
@@ -49,7 +50,8 @@ flowchart TD
     N --> O[kind cluster<br/>Kyverno + Pod Security Admission]
     O --> P[Deploy signed digest<br/>smoke and NetworkPolicy tests]
     P --> Q[Admission tests<br/>3 deploys that must be refused]
-    J -. "main push with EC2_DEPLOY_ENABLED=true (currently off)" .-> R[ECR push + SSM deploy to EC2]
+    J -. "main push with EC2_DEPLOY_ENABLED=true (currently off)" .-> R[ECR push + SSM deploy to EC2<br/>waits for the result]
+    T -.-> R
 
     style K fill:#f8d7da,stroke:#dc3545
     style Q fill:#d4edda,stroke:#28a745
@@ -66,8 +68,8 @@ The workflow is [`.github/workflows/devsecops-pipeline.yml`](.github/workflows/d
 |---|---|---|---|---|
 | SAST | CodeQL, `security-extended` queries | Python source | Any finding with GitHub security severity 7.0 or higher (high, critical). CodeQL itself never fails a job, so a gate step reads the SARIF output | None in use |
 | Dependencies | pip-audit 2.10.1 | Every package resolved from `requirements.txt`, including transitive ones, against the PyPI and OSV advisory databases | Any known vulnerability | `--ignore-vuln` flags in the workflow (none in use) |
-| Infrastructure as code | checkov 3.4.11, `terraform fmt`, `terraform validate` | Everything under `terraform/` | Any failed check, formatting drift or invalid configuration | Inline `#checkov:skip=<ID>:<reason>` on the resource (19, each with a written reason) |
-| Kubernetes manifests | kubeconform 0.8.0, checkov, Kyverno CLI | The rendered CI overlay, test manifests and policy unit tests | Schema errors against the Kubernetes 1.37 API, failed checkov checks, failed policy tests | One `checkov.io/skip` annotation with a reason |
+| Infrastructure as code | checkov 3.4.11, `terraform fmt`, `terraform validate` | Everything under `terraform/` | Any failed check, formatting drift or invalid configuration | Inline `#checkov:skip=<ID>:<reason>` on the resource (16, each with a written reason) |
+| Kubernetes manifests | kubeconform 0.8.0, checkov, Kyverno CLI | The rendered CI overlay, test manifests and policy unit tests | Schema errors against the Kubernetes 1.37 API, failed checkov checks, failed policy tests | None in use |
 | Container image | Trivy 0.76.2 | OS and Python packages in the built image | HIGH or CRITICAL vulnerabilities that have a fix available | None in use |
 | DAST | OWASP ZAP baseline (passive) | The running container over HTTP | Any alert | [`.zap/rules.tsv`](.zap/rules.tsv) IGNORE entries with reasons (2) |
 | Admission control | Kyverno 1.20, Pod Security Admission | Every pod created in the kind cluster | Unsigned images, missing SBOM attestation, hardening violations, host namespaces | None in use |
@@ -135,7 +137,7 @@ Of the 28 failed checks, 9 were fixed:
 - no automatic public IPs in the public subnets (both)
 - lock down the VPC's default security group
 
-The other 19 are skipped inline, each with a reason written next to the resource. Most are customer-managed KMS keys, cross-region replication and monitoring add-ons that cost money or need key policies that can't be tested while the stack is torn down. Skipped checks still appear as warnings under **Security > Code scanning**, which keeps the accepted risks visible.
+Three more were fixed later by giving both S3 KMS keys explicit key policies and encrypting the CloudTrail trail with its bucket's key. The remaining 16 are skipped inline, each with a reason written next to the resource. Most are cross-region replication, extra customer-managed KMS keys and monitoring add-ons that cost money at portfolio scale. Skipped checks still appear as warnings under **Security > Code scanning**, which keeps the accepted risks visible.
 
 ### ZAP: informational alerts
 
@@ -162,7 +164,7 @@ There is no private key to store, rotate or leak.
 
 **Pinning and updates.**
 - Actions are pinned to full commit SHAs. Tags can be moved: in March 2026 an attacker force-pushed 76 of the 77 tags in `aquasecurity/trivy-action`.
-- Python packages are pinned to exact versions.
+- Python packages are pinned to exact versions and to the SHA-256 hashes of their files (165 hashes across 8 packages). The image and CI install with `pip install --require-hashes`, so a substituted file with the same version number, or any unlisted dependency, fails the build.
 - The base image is pinned by digest.
 - The Terraform provider is pinned with checksums in the committed `.terraform.lock.hcl`.
 - [Dependabot](.github/dependabot.yml) opens weekly update pull requests for all four, and every update goes through the same gates.
@@ -190,6 +192,7 @@ The manifests live in [`k8s/`](k8s/): a Kustomize base plus an overlay for CI.
 | No privilege escalation, read-only root filesystem, all Linux capabilities dropped, `RuntimeDefault` seccomp | Container `securityContext` |
 | CPU and memory requests and limits, readiness and liveness probes on `/healthz` | Container spec |
 | Dedicated service account with no API token mounted | `k8s/base/serviceaccount.yaml` |
+| The Flask secret is a read-only file (mode 0440) from a Secret volume, not an environment variable, so it isn't visible in the pod's environment or to child processes | `FLASK_SECRET_KEY_FILE` in the Deployment |
 | Only writable path is a 16Mi in-memory `/tmp` (Gunicorn needs one) | `emptyDir` volume |
 | Default deny for ingress and egress. The base allows only DNS to the cluster DNS pods; the CI overlay allows one labelled smoke-test client | `k8s/base/networkpolicy.yaml`, `k8s/overlays/ci/` |
 | Image reference is an all-zero digest until CI sets the signed one, so a forgotten step fails closed | `k8s/base/kustomization.yaml` |
@@ -298,16 +301,40 @@ The pipeline scans and validates this code on every run, but never applies it. `
 
 ## EC2 deployment status
 
-The AWS stack is torn down to avoid paying for an always-on NAT gateway and instance. The `deploy` job is therefore skipped unless the repository variable `EC2_DEPLOY_ENABLED` is `true`.
+The AWS stack is torn down to avoid paying for it while it isn't needed: roughly $50 a month, mostly the NAT gateway. The `deploy` job is therefore skipped unless the repository variable `EC2_DEPLOY_ENABLED` is `true`.
 
-The rollout code has known problems that need fixing before it's turned back on. They couldn't be tested with the stack down:
+**Four bugs in the original rollout were fixed.** Each one alone would have stopped a new image from running:
 
-1. The systemd unit runs `secure-python-app:latest`, but the job pulls `<ecr>/secure-python-app:<sha>` and never retags it, so the restarted service would not run the new image.
-2. The instance never logs in to ECR before `docker pull`.
-3. The instance role's ECR pull permission requires `aws:SourceVpc`, which AWS only sets for requests through a VPC endpoint, and the VPC has none.
-4. `aws ssm send-command` returns as soon as the command is queued, so the job reports success without knowing whether the instance actually deployed.
+1. The systemd unit ran `secure-python-app:latest`, which was never pulled or tagged.
+2. The instance never logged in to ECR.
+3. The ECR pull permission required `aws:SourceVpc`, which AWS only sets for requests through a VPC endpoint, and the VPC has none.
+4. `aws ssm send-command` returned as soon as the command was queued, so the job reported success either way.
 
-The Kubernetes path above is the tested deployment path.
+**How the rollout works now.** The `deploy` job pushes to ECR and finds the instance. It sends [`deploy/ec2/deploy.sh`](deploy/ec2/deploy.sh) over SSM Run Command, base64-encoded, then waits for the command's real result and fails unless it succeeded. On the instance, the script does this:
+1. Logs in to ECR with the instance role.
+2. Pulls the image by digest.
+3. Refreshes the Flask secret from SSM Parameter Store into a 0400 file owned by the container user.
+4. Points [`deploy/ec2/secure-python-app.service`](deploy/ec2/secure-python-app.service) at the new digest and restarts it.
+5. Health-checks the app, and rolls back to the previous image if the new one never becomes healthy.
+
+The unit runs the container with the same hardening as the Kubernetes pods: read-only root filesystem, all capabilities dropped, no privilege escalation, non-root UID, resource limits, and the secret as a read-only file. Terraform's user data installs that exact unit file.
+
+**What's tested, at no cost.** The `ec2-rollout-test` job runs the same script and unit on every pipeline run. It uses the systemd-based GitHub runner and a local registry in place of ECR, with only the ECR login and the SSM secret fetch stubbed. It checks three things:
+- A good deploy runs the right digest, hardened, with the secret as a file.
+- A broken image fails the deploy and is rolled back automatically.
+- An image referenced by tag instead of digest is refused.
+
+The real `deploy` job depends on this test passing.
+
+**What's not tested** without paying for the stack: SSM delivery, the IAM permissions, and ECR authentication. A local `terraform plan` against the real account (no apply) on 2026-11-27 planned 53 resources with no errors.
+
+**To turn it on:**
+1. Apply the Terraform.
+2. Overwrite the SSM placeholder secret.
+3. Add the `AWS_DEPLOY_ROLE_ARN` secret.
+4. Set the repository variable `EC2_DEPLOY_ENABLED=true`.
+
+To stop paying, run `terraform -chdir=terraform destroy`. Empty the S3 buckets first, including all object versions, because they aren't set to delete their contents.
 
 ## Running the pipeline on your own fork
 
@@ -316,19 +343,17 @@ The Kubernetes path above is the tested deployment path.
 3. Change `jm5579/devsecops-pipeline` in the workflow (`GHCR_IMAGE`, `CERT_IDENTITY_REGEXP`), in `k8s/base/kustomization.yaml` and in `policies/verify-image-signatures.yaml` to your own `owner/repo`.
 4. Run the workflow from the **Actions** tab (**Run workflow**), or push to `main`.
 
-The EC2 path additionally needs the Terraform stack applied and the `AWS_DEPLOY_ROLE_ARN` secret. See [EC2 deployment status](#ec2-deployment-status) first.
+The EC2 path additionally needs the Terraform stack applied, the `AWS_DEPLOY_ROLE_ARN` secret and the `EC2_DEPLOY_ENABLED` variable. It costs money while the stack is up; see [EC2 deployment status](#ec2-deployment-status).
 
 ## Future improvements
 
 1. **EKS deployment through Terraform**, to run the same manifests and policies on a managed cluster (the EKS control plane costs about $73 a month, so it would be applied and destroyed on demand).
 2. **External Secrets Operator with AWS Secrets Manager**, so the Flask secret comes from AWS instead of being created in CI.
 3. **Falco** for runtime alerts, such as a shell spawned in a container.
-4. **Mount the Flask secret as a file** instead of an environment variable (the one checkov skip in the Kubernetes manifests).
-5. **Customer-managed KMS keys with explicit key policies** for the flow log group, the SSM parameter and CloudTrail (several of the checkov skips).
-6. **Fix and re-enable the EC2 rollout** (see [EC2 deployment status](#ec2-deployment-status)).
-7. **Hash-pinned Python dependencies** (`pip install --require-hashes`), so a tampered package with the same version number is rejected.
-8. **Alerting on CloudTrail events**, through CloudWatch Logs and SNS.
-9. **Multi-AZ NAT gateways, an ALB with AWS WAF, and an Auto Scaling Group** for the EC2 path.
+4. **Customer-managed KMS keys for the flow log group and the SSM parameter** (two of the checkov skips). Each adds about $1 a month and a key policy for the logs service or the instance role.
+5. **Run the EC2 rollout once against real AWS** (apply, deploy, destroy on the same day) to cover SSM delivery, IAM and ECR authentication, which the CI test stubs.
+6. **Alerting on CloudTrail events**, through CloudWatch Logs and SNS.
+7. **Multi-AZ NAT gateways, an ALB with AWS WAF, and an Auto Scaling Group** for the EC2 path.
 
 ## Repository topics
 

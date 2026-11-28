@@ -69,12 +69,16 @@ provisioned entirely inside AWS so it never has to leave AWS:
      --overwrite \
      --region ca-central-1
    ```
-3. The EC2 instance's `systemd` unit (see
-   `terraform/modules/ec2/user_data.sh.tftpl`) fetches and decrypts that
-   parameter at service start time using its own IAM role - the value
-   never transits GitHub Actions, never appears in a workflow log, and
-   never appears in Terraform state (the resource's `value` is a
-   deliberate placeholder with `lifecycle { ignore_changes = [value] }`).
+3. On every deploy, `deploy/ec2/deploy.sh` (run on the instance over SSM)
+   fetches and decrypts that parameter with the instance's own IAM role
+   and writes it to `/etc/secure-python-app/flask-secret-key`, mode 0400,
+   owned by the container's UID. The systemd unit bind-mounts that file
+   read-only into the container and points `FLASK_SECRET_KEY_FILE` at it,
+   so the value is not an environment variable and does not show up in
+   `docker inspect`. The value never transits GitHub Actions, never
+   appears in a workflow log, and never appears in Terraform state (the
+   resource's `value` is a deliberate placeholder with
+   `lifecycle { ignore_changes = [value] }`).
 
 ## 4. Rotating a secret
 
@@ -84,8 +88,10 @@ provisioned entirely inside AWS so it never has to leave AWS:
   policy change updates the role in place; the ARN itself doesn't change
   unless the role is destroyed and recreated.
 - **Flask secret key**: run the `aws ssm put-parameter --overwrite`
-  command above with a new value, then restart the service
-  (`aws ssm send-command ... systemctl restart secure-python-app.service`).
+  command above with a new value, then run the pipeline's deploy again.
+  `deploy.sh` re-fetches the secret on every deploy before restarting the
+  service. In the kind cluster the secret is random for every run, so
+  there is nothing to rotate.
 
 ## 5. What CI never has access to
 
