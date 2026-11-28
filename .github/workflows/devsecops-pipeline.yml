@@ -736,7 +736,17 @@ jobs:
       # nothing), so the app can't slip in before enforcement starts.
       - name: Apply admission policies and wait until they enforce
         run: |
-          kubectl apply -f policies/require-pod-hardening.yaml -f policies/verify-image-signatures.yaml
+          # Kyverno validates its own policies through a webhook that can
+          # still be refusing connections for a few seconds after its pods
+          # report Ready, so retry the apply until the webhook answers.
+          for i in $(seq 1 60); do
+            if kubectl apply -f policies/require-pod-hardening.yaml -f policies/verify-image-signatures.yaml; then
+              break
+            fi
+            if [ "$i" -eq 60 ]; then echo "Kyverno webhook never became reachable"; exit 1; fi
+            echo "Kyverno webhook not ready yet (attempt $i), retrying"
+            sleep 2
+          done
           kubectl apply -f k8s/base/namespace.yaml
           kubectl create namespace policy-test
           for i in $(seq 1 90); do
