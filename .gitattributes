@@ -1,0 +1,11 @@
+# .gitattributes
+#
+# Files executed or parsed on Linux must keep LF line endings even when the
+# repository is checked out on Windows (core.autocrlf=true). A shell script
+# or systemd unit with CRLF endings breaks: bash reads "set -euo pipefail\r"
+# as an invalid option. Terraform embeds user_data.sh.tftpl and the systemd
+# unit into the instance's user data, so a Windows checkout used for
+# `terraform apply` would otherwise ship a broken boot script.
+*.sh      text eol=lf
+*.tftpl   text eol=lf
+*.service text eol=lf
