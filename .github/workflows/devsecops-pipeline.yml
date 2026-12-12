@@ -79,13 +79,13 @@ jobs:
           persist-credentials: false
 
       - name: Initialize CodeQL
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           languages: python
           queries: security-extended # SECURITY DECISION: broader query pack than the default, catches more CWE classes
 
       - name: Perform CodeQL analysis
-        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: "/language:python"
           output: codeql-results
@@ -250,7 +250,7 @@ jobs:
             --output cli --output sarif --output-file-path console,checkov-results/results.sarif
 
       - name: Upload checkov results to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         if: always()
         with:
           sarif_file: checkov-results/results.sarif
@@ -333,7 +333,7 @@ jobs:
             --output cli --output sarif --output-file-path console,k8s-validate-results/checkov-k8s.sarif
 
       - name: Upload checkov results to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         if: always()
         with:
           sarif_file: k8s-validate-results/checkov-k8s.sarif
@@ -470,7 +470,7 @@ jobs:
           scanners: vuln
 
       - name: Upload Trivy scan results to GitHub Security tab
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         if: always()
         with:
           sarif_file: trivy-results.sarif
@@ -957,7 +957,7 @@ jobs:
         run: docker load -i image.tar
 
       - name: Configure AWS credentials via OIDC
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           # SECURITY DECISION: OpenID Connect federation to an IAM role
           # instead of static AWS access keys stored as a GitHub secret.
